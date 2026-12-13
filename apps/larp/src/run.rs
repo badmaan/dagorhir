@@ -47,8 +47,13 @@ pub fn run(
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    // DirectStorage's decoded results can use a separate volume from the translations.
+    let storage_cache = std::env::var_os("LARP_DSTORAGE_CACHE_DIR").filter(|dir| !dir.is_empty());
+    let storage_cache = match storage_cache {
+        Some(root) => larp_core::config::cache_dir_at(&Path::new(&root).join("dstorage"))?,
+        None => cfg.cache_subdir("dstorage")?,
+    };
+    larp_hle::modules::dstorage::use_cache(storage_cache);
     // Keep an owner in this scope until the watchdog guard has joined its worker.
     let image = Arc::new(larp_loader::load(&prepared, &images)?);
     // The title's watchdog is fed while a draw or dispatch waits for its
@@ -142,6 +147,27 @@ pub fn run(
         return Ok(());
     }
 
+    // Only remember a recognized title after loading and binding it successfully.
+    #[cfg(windows)]
+    if build.is_some()
+        && let Ok(path) = std::path::absolute(exe)
+        && let Some(path) = path.to_str()
+    {
+        let _ = std::fs::write(cfg.data_dir.join("last-game.txt"), path);
+    }
+
+    let _image_residency = crate::image_residency::ImageResidency::lock(image.base());
+    if std::env::var_os("LARP_LOCK_D3D12_CORE").is_some_and(|mode| mode == "1")
+        || larp_hle::modules::dstorage::defer_resident_cache_until_post_prewarm()
+    {
+        larp_hle::on_post_prewarm(|| {
+            if std::env::var_os("LARP_LOCK_D3D12_CORE").is_some_and(|mode| mode == "1") {
+                crate::image_residency::lock_d3d12_core();
+            }
+            larp_hle::modules::dstorage::load_resident_cache_after_prewarm();
+        });
+    }
+
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default), chosen once at start:
@@ -193,6 +219,7 @@ pub fn run(
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
+            larp_hle::modules::xgamesave::shutdown();
             larp_hle::modules::gameinput::shutdown();
         }
     }
@@ -242,6 +269,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
@@ -252,7 +280,7 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     // GIMZZY 4.0: dynamic weather progression & seasonal schedule fixes
-    // (`LARP_WEATHER_FIX=1`, off when unset/0) and optional VI-Patch effects
+    // (`LARP_WEATHER_FIX=1`, off when unset/0) and optional visual effects
     // (`LARP_NO_AIM_VIGNETTE=1`, `LARP_NO_LENS_FLARE=1`, off when unset/0).
     crate::weather::install(&hash, image.base());
     crate::effects::install(image.base(), image.info().size_of_image as usize);
@@ -275,14 +303,16 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mapmouse::install(image.base()) };
+    unsafe {
+        larp_hle::joinwake::install(&hash, image.base());
+        larp_hle::mapmouse::install(image.base());
+    }
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
-    crate::hooks::whole_map_slew(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -356,25 +386,26 @@ fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::
     cfg.cache_subdir("pipelines")
 }
 
-fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> bool {
-    env.map_or(setting == Some("on"), |value| value == "1")
+fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> Option<bool> {
+    match env {
+        Some(v) => Some(v == "1"),
+        None => match setting {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => None,
+        },
+    }
 }
 
-#[cfg(test)]
-mod pipeline_residency_tests {
-    use super::keep_graphics_pipelines;
+#[test]
+fn pipeline_residency_respects_explicit_choices() {
     use std::ffi::OsStr;
-
-    #[test]
-    fn residency_is_opt_in_and_environment_overrides_the_settings_file() {
-        assert!(!keep_graphics_pipelines(None, None));
-        assert!(!keep_graphics_pipelines(None, Some("default")));
-        assert!(!keep_graphics_pipelines(None, Some("off")));
-        assert!(keep_graphics_pipelines(None, Some("on")));
-        assert!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")));
-        assert!(!keep_graphics_pipelines(Some(OsStr::new("invalid")), Some("on")));
-    }
+    assert_eq!(keep_graphics_pipelines(None, None), None);
+    assert_eq!(keep_graphics_pipelines(None, Some("default")), None);
+    assert_eq!(keep_graphics_pipelines(None, Some("off")), Some(false));
+    assert_eq!(keep_graphics_pipelines(None, Some("on")), Some(true));
+    assert_eq!(keep_graphics_pipelines(Some(OsStr::new("1")), Some("off")), Some(true));
+    assert_eq!(keep_graphics_pipelines(Some(OsStr::new("0")), Some("on")), Some(false));
 }
 
 /// The title's calls into the console's ray-tracing structure builder
@@ -725,7 +756,16 @@ mod prompt_style_tests {
 /// menu. Run before anything reads them (the advisor, the mods, the title).
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     #[cfg(windows)]
-    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
+    {
+        let path = crate::nvprofile::own_executable_key();
+        let heap = path.as_deref().and_then(crate::nvprofile::query_heap_mb);
+        match heap {
+            Some(Some(mb)) => println!("nvidia         effective shader heap {mb} MiB"),
+            Some(None) => println!("nvidia         effective shader heap 512 MiB (driver default)"),
+            None => {}
+        }
+        larp_hle::settings::shader_heap_is(heap);
+    }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();

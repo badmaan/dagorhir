@@ -45,14 +45,10 @@
 //! later, behind the mapping in the graphics queue's order or by the compute queue's wait for
 //! the sends.
 //!
-//! The pieces' buffers ([`Class::Geometry`]) are written from the copy queue (a piece's bytes
-//! going up, `Host::pieces_send`), which nothing above orders against the graphics queue. So
-//! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
-//! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
-//! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
+//! The copy queue writes the pieces' buffers ([`Class::Geometry`]). The graphics queue waits
+//! for earlier copies before changing a geometry buffer's mappings. The copy queue then
+//! waits for the graphics queue's tile fence before subsequent uploads, including uploads to
+//! other chunks of the same reserved buffer. A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
@@ -176,7 +172,7 @@ static SPARSE: Mutex<Registry> =
     Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
-    SPARSE.lock().unwrap_or_else(|e| e.into_inner())
+    crate::lock_zoned!(SPARSE, "lock wait: sparse")
 }
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
@@ -514,8 +510,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
+    let mut geometry_maps = false;
+    let mut geometry_unmaps = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -528,7 +524,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
+            geometry_maps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
                 resource: e.resource.clone(),
@@ -549,6 +545,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_unmaps |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
@@ -559,6 +556,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
+            geometry_unmaps |= e.class == Class::Geometry && !e.chunks.is_empty();
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -577,9 +575,20 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
+        // The copy queue writes other chunks of the pieces' buffers while the
+        // graphics queue maps theirs: D3D12's debug layer calls a mapping of
+        // a resource with writes to it in the air on another queue a race
+        // (message 1047; a page fault followed on an RX 9070 XT). The
+        // graphics queue goes behind the copies sent so far first, as it
+        // does for unmappings; the copy queue waits only for mappings
+        // signalled before this, so neither waits for the other. From
+        // DropItLikeItsHot (`LARP_TILES_AFTER_COPIES`, `=0` leaves it out).
+        if geometry_maps && tiles_after_copies() {
+            host.tiles_behind_copies();
+        }
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if geometry_maps || geometry_unmaps {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
@@ -588,25 +597,87 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
+/// Whether the pieces' buffers' mappings go behind the copy queue's writes ([`send`]): on
+/// unless `LARP_TILES_AFTER_COPIES=0`.
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").ok().is_none_or(|v| v.trim() != "0"))
+}
+
+fn merge_tile_spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_TILE_SPAN_MERGE").is_some_and(|value| value == "1");
+        tracing::info!(enabled, "sparse buffers: merge contiguous tile mappings");
+        enabled
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TileSpan {
+    tile: u32,
+    count: u32,
+    heap_tile: Option<u32>,
+}
+
+impl From<&Op> for TileSpan {
+    fn from(op: &Op) -> Self {
+        Self { tile: op.tile, count: op.tiles, heap_tile: op.heap.as_ref().map(|(_, at)| *at) }
+    }
+}
+
+fn tile_spans(input: impl ExactSizeIterator<Item = TileSpan>) -> Vec<TileSpan> {
+    let mut spans: Vec<TileSpan> = Vec::with_capacity(input.len());
+    for next in input {
+        if let Some(current) = spans.last_mut()
+            && current.tile.checked_add(current.count) == Some(next.tile)
+            && match (current.heap_tile, next.heap_tile) {
+                (Some(first), Some(second)) => first.checked_add(current.count) == Some(second),
+                (None, None) => true,
+                _ => false,
+            }
+            && let Some(count) = current.count.checked_add(next.count)
+        {
+            current.count = count;
+        } else {
+            spans.push(next);
+        }
+    }
+    spans
+}
+
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
-            .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
-            .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        let merged = (group.len() > 1 && merge_tile_spans()).then(|| tile_spans(group.iter().map(TileSpan::from)));
+        let count = merged.as_ref().map_or(group.len(), Vec::len);
+        let mut coords = Vec::with_capacity(count);
+        let mut sizes = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count);
+        let mut counts = Vec::with_capacity(count);
+        let mut push = |span: TileSpan| {
+            coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: span.tile, Y: 0, Z: 0, Subresource: 0 });
+            sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: span.count, UseBox: false.into(), ..Default::default() });
+            offsets.push(span.heap_tile.unwrap_or(0));
+            counts.push(span.count);
+        };
+        if let Some(spans) = &merged {
+            spans.iter().copied().for_each(&mut push);
+        } else {
+            group.iter().map(TileSpan::from).for_each(&mut push);
+        }
+        let flag = if group[0].heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![flag; counts.len()];
+        let n = count as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
+            let zone = larp_tracy::zone!("graphics queue: update sparse tile mappings");
+            if zone.on() {
+                zone.text(format_args!("regions={n} original={}", group.len()));
+            }
             queue.UpdateTileMappings(
                 &group[0].resource,
                 n,

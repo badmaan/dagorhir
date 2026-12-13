@@ -230,6 +230,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { kind: Kind::Bool, .. } => parse(s, text.trim())
+            .flatten()
+            .map(|i| s.choices[i].value),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -901,6 +904,9 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     if first {
+        let own: Vec<String> =
+            s.opts.iter().filter_map(|o| o.title.map(|v| format!("{}={}", o.def.key, o.number(v)))).collect();
+        println!("settings       the title's own values: {}", own.join(" "));
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {

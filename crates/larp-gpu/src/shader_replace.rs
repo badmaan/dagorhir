@@ -58,6 +58,26 @@ const STAGES: [(&str, ShaderKind); 4] = [
     ("compute", ShaderKind::Compute),
     ("mesh", ShaderKind::Mesh),
 ];
+const TILED_CASCADES_HASH: &str = "191ecaed66eea3b1";
+const STRUCTURED_CASCADES_MAX_BYTES: usize = 80_000;
+// Each validated DXIL digest is specific to the program and heap width.
+// A different compiler output needs revalidation before it can run.
+const GATHER_CASCADES: [(&str, [&str; 2]); 2] = [
+    (
+        "915ed81ea580a276",
+        [
+            "43d0e125d1c3bb3ad126266f1636765c5b721ca16f8ad53704ad14d9e5c4ac3e",
+            "986b667f6c250d08f9144bc1f98c7376d7a84fd5d71d1149e1ccad1e8a568752",
+        ],
+    ),
+    (
+        "87df99711607dd60",
+        [
+            "1ddce98f1f8e4ab33c4fbcf0c1adb56535143728ef57f0b384179c796b1f1f01",
+            "4ecdde0cb159fb5d0d81126916d86078c8d0202e2fafbbcbf155ce51b5f1bddd",
+        ],
+    ),
+];
 
 /// The layer's name of a translated program's stage.
 pub fn stage_name(stage: HwStage) -> Option<&'static str> {
@@ -164,6 +184,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Structured cascades for the tiled shadow shader or a validated gather variant.
+    structured: Option<Box<File>>,
+    /// Variant grouping consecutive raw dword loads in lighting shaders.
+    grouped_lighting: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -245,6 +269,54 @@ fn switched_off() -> bool {
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// Fingerprint the loaded replacements, including the variants and sidecars
+/// that can change a root signature or the selected bytecode.
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let mut files: Vec<_> = FOLDER.get().and_then(|result| result.as_ref().ok()).into_iter().flatten().collect();
+    files.sort_unstable_by_key(|((shader, stage), _)| (shader.0, *stage));
+    hash.update(&(files.len() as u64).to_le_bytes());
+    for ((shader, stage), file) in files {
+        hash.update(&shader.0.to_le_bytes());
+        hash.update(&(stage.len() as u64).to_le_bytes());
+        hash.update(stage.as_bytes());
+        file.hash_interface(&mut hash);
+    }
+    *hash.finalize().as_bytes()
+}
+
+impl File {
+    fn hash_interface(&self, hash: &mut blake3::Hasher) {
+        hash.update(&(self.bytes.len() as u64).to_le_bytes());
+        hash.update(&self.bytes);
+        hash.update(&[u8::from(self.heap)]);
+        hash.update(&(self.views.len() as u64).to_le_bytes());
+        for view in &self.views {
+            hash.update(&[view.k, view.slot, u8::from(view.positions)]);
+            hash.update(&view.dword.to_le_bytes());
+        }
+        if let Some(interface) = &self.interface {
+            hash.update(&[1, u8::from(interface.strides), u8::from(interface.group_base.is_some())]);
+            hash.update(&interface.group_base.unwrap_or_default().to_le_bytes());
+            hash.update(&(interface.samplers.len() as u64).to_le_bytes());
+            for (words, compare) in &interface.samplers {
+                for word in words {
+                    hash.update(&word.to_le_bytes());
+                }
+                hash.update(&[u8::from(*compare)]);
+            }
+        } else {
+            hash.update(&[0]);
+        }
+        for variant in [&self.wide, &self.od, &self.structured, &self.grouped_lighting] {
+            hash.update(&[u8::from(variant.is_some())]);
+            if let Some(variant) = variant {
+                variant.hash_interface(hash);
+            }
+        }
+    }
 }
 
 /// Active replacements that cannot be used with the wide descriptor heap.
@@ -398,6 +470,11 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    let grouped = std::env::var_os("LARP_LIGHTING_GROUP_RAW_LOADS").is_some_and(|value| value == "1");
+    let volumetric = std::env::var_os("LARP_VOLUMETRIC_GROUP_RAW_LOADS").is_some_and(|value| value == "1");
+    let grouped_dir = dir.join("lighting-raw-loads");
+    let gather = std::env::var_os("LARP_GATHER_CASCADES").is_some_and(|v| v == "1");
+
     for file in files.values_mut() {
         let fname = file
             .path
@@ -415,6 +492,66 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+    }
+    if grouped || volumetric {
+        let variants = [
+            ("2fe078146e7045ff", grouped),
+            ("915ed81ea580a276", grouped),
+            ("87df99711607dd60", volumetric),
+        ];
+        for (hash, enabled) in variants {
+            if !enabled {
+                continue;
+            }
+            let Some(base) = files.get_mut(&(hash.to_owned(), "compute")) else { continue };
+            let name = format!("{hash}.compute.dxil");
+            let Some(mut variant) = load_variant(&grouped_dir.join(&name), base, "lighting raw loads", refused) else {
+                tracing::warn!(hash, "grouped lighting loads requested without an installed variant");
+                continue;
+            };
+            variant.wide = load_variant(
+                &grouped_dir.join("heap-2097152").join(&name), base, "lighting raw loads wide", refused,
+            ).map(Box::new);
+            base.grouped_lighting = Some(Box::new(variant));
+        }
+    }
+    if gather {
+        let root = dir.join("structured-cascades");
+        for (hash, digests) in GATHER_CASCADES {
+            let Some(base) = files.get_mut(&(hash.to_owned(), "compute")) else { continue };
+            let name = format!("{hash}.compute.dxil");
+            let mut read = |folder: &Path, expected: &str| {
+                let path = folder.join(&name);
+                let candidate = load_variant(&path, base, "gather cascades", refused)?;
+                if candidate.digest_set || blake3::hash(&candidate.bytes).to_hex().as_str() != expected {
+                    *refused += 1;
+                    tracing::warn!(hash, file = %path.display(), "unrecognized gather cascades shader, keeping existing replacement");
+                    return None;
+                }
+                Some(Box::new(candidate))
+            };
+            if let Some(mut variant) = read(&root, digests[0]) {
+                variant.wide = read(&root.join("heap-2097152"), digests[1]);
+                base.structured = Some(variant);
+            }
+        }
+    }
+    if let Some(base) = files.get_mut(&(TILED_CASCADES_HASH.to_owned(), "compute"))
+        && let Some(mut structured) = load_variant(
+            &dir.join("structured-cascades").join("191ecaed66eea3b1.compute.dxil"),
+            base,
+            "structured cascades",
+            refused,
+        )
+    {
+        structured.wide = load_variant(
+            &dir.join("structured-cascades").join("heap-2097152").join("191ecaed66eea3b1.compute.dxil"),
+            base,
+            "structured cascades wide",
+            refused,
+        )
+        .map(Box::new);
+        base.structured = Some(Box::new(structured));
     }
 }
 
@@ -563,6 +700,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        structured: None,
+        grouped_lighting: None,
     };
     Ok(((hash, stage), file))
 }
@@ -726,6 +865,7 @@ enum NvidiaShadowPolicy {
 ///   `Skip` if `nvidia-od/` is absent).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
 /// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
+///   The separate `structured` override falls back to this policy if its sidecar is unavailable.
 fn nvidia_shadow_policy(
     hash: &str,
     stage: &str,
@@ -734,7 +874,7 @@ fn nvidia_shadow_policy(
     is_blackwell: bool,
     has_od: bool,
 ) -> NvidiaShadowPolicy {
-    if stage != "compute" || hash != "191ecaed66eea3b1" {
+    if stage != "compute" || hash != TILED_CASCADES_HASH {
         return NvidiaShadowPolicy::UseO3;
     }
     match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
@@ -781,49 +921,70 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    let file = if stage == "compute" && hash == TILED_CASCADES_HASH {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
-            NvidiaShadowPolicy::Skip => {
-                if let Some(version) = ver {
-                    tracing::warn!(
-                        hash,
-                        driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-                    );
-                } else {
-                    tracing::warn!(hash, "shader replacement skipped (LARP_NVIDIA_SHADOW_REPLACE=0)");
-                }
-                return None;
+        let structured = if env.as_deref().map_or(blackwell, |value| value.trim().eq_ignore_ascii_case("structured")) {
+            let candidate = base
+                .structured
+                .as_deref()
+                .and_then(pick_heap_variant)
+                .filter(|file| file.bytes.len() <= STRUCTURED_CASCADES_MAX_BYTES);
+            if candidate.is_none() {
+                tracing::warn!(hash, "compact structured cascades shader unavailable for the active heap; using the existing NVIDIA shadow policy");
             }
-            NvidiaShadowPolicy::UseOd => {
-                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
-                tracing::info!(
-                    hash,
-                    driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
-                );
-                od_variant?
-            }
-            NvidiaShadowPolicy::UseO3 => {
-                if env
-                    .as_deref()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
-                    && od_variant.is_none()
-                {
-                    tracing::warn!(
-                        hash,
-                        stage,
-                        "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
-                    );
+            candidate
+        } else {
+            None
+        };
+        if let Some(file) = structured {
+            file
+        } else {
+            match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+                NvidiaShadowPolicy::Skip => {
+                    if let Some(version) = ver {
+                        tracing::warn!(
+                            hash,
+                            driver = format_args!("{}.{:02}", version / 100, version % 100),
+                            "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        );
+                    } else {
+                        tracing::warn!(hash, "shader replacement skipped (LARP_NVIDIA_SHADOW_REPLACE=0)");
+                    }
+                    return None;
                 }
-                o3_variant?
+                NvidiaShadowPolicy::UseOd => {
+                    let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                    tracing::info!(
+                        hash,
+                        driver = %driver,
+                        "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    );
+                    od_variant?
+                }
+                NvidiaShadowPolicy::UseO3 => {
+                    if env
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                        && od_variant.is_none()
+                    {
+                        tracing::warn!(
+                            hash,
+                            stage,
+                            "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                        );
+                    }
+                    o3_variant?
+                }
             }
         }
     } else {
-        o3_variant?
+        base.structured
+            .as_deref()
+            .and_then(pick_heap_variant)
+            .or_else(|| base.grouped_lighting.as_deref().and_then(pick_heap_variant))
+            .or(o3_variant)?
     };
     let with = match with_views(host, &file.views) {
         Ok(with) => with,

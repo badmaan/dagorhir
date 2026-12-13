@@ -1,10 +1,10 @@
-//! Two of ZiZc3's VI-Patch effects (github.com/ZiZc3/VI-Patch), as Darner ports them
-//! (`darner-loader`'s `vi_patch`, GPL-3.0): no vignette when aiming or moving fast
+//! Two of ZiZc3's visual effects as ported by Darner
+//! (`darner-loader`, GPL-3.0): no vignette when aiming or moving fast
 //! (`LARP_NO_AIM_VIGNETTE=1`) and no lens flare (`LARP_NO_LENS_FLARE=1`). Each is off without
 //! its switch, and each compares the title's bytes first: another build of the title is left
 //! alone.
 //!
-//! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets): +0x496970 applies
+//! What the title does (build 1.0.2.1, image offsets): +0x496970 applies
 //! the exposure spot meter's modifiers by the camera's state, `SPOTMETER_aiming` when aiming and
 //! `SPOTMETER_fast` when moving fast. Both bring a black vignette and move the spot the exposure
 //! is metered on. Both blocks are skipped: the `jne` ahead of each becomes `jmp`.

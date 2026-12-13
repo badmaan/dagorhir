@@ -563,16 +563,21 @@ pub(crate) enum Sent {
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
 /// copy for `why` (counted; the check takes their hash).
 pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
+    sent_bytes(object, why, bytes, bytes.len() as u64);
+}
+
+/// Count only the uploaded range, while still checking the whole object.
+pub(crate) fn sent_bytes(object: &Object, why: Sent, bytes: &[u8], uploaded: u64) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
     };
     add(n, 1);
-    add(b, bytes.len() as u64);
+    add(b, uploaded);
     #[cfg(feature = "diagnostics")]
     check::sent(object, bytes);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = object;
+    let _ = (object, bytes);
 }
 
 /// A list of a program that stores by address declared every copy in the

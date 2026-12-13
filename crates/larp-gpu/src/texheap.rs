@@ -22,26 +22,36 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATES, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-    ID3D12Device10, ID3D12Heap, ID3D12Resource,
+    ID3D12Device10, ID3D12Device12, ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        defer_budget: i32,
+        unlocked_growth: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        cache_sizes: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        trace: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+        trace_data: *mut c_void,
     ) -> HRESULT;
-    fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64, stats_only: i32);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     fn larp_d3d12ma_alloc_piece(
         heaps: *mut c_void,
@@ -56,7 +66,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
     fn larp_d3d12ma_pool_free(heaps: *mut c_void, pool_idx: u32, free_bytes: *mut u64, empty_blocks: *mut u64);
-    fn larp_d3d12ma_prealloc_one(heaps: *mut c_void, pool_idx: u32, target_empty: u32) -> u32;
+    fn larp_d3d12ma_prealloc_one(heaps: *mut c_void, pool_idx: u32, target_empty: u32, direct: i32) -> u32;
 }
 
 /// Matches `PIECE` GUID in `d3d12ma/shim.cpp` for attaching a `D3D12MA::Allocation`
@@ -86,6 +96,24 @@ const TEXHEAP_PREALLOC_LOW_WATER_POOL2: u64 = 2 * BLOCK;
 /// Target spare empty 64 MiB blocks maintained ahead of streaming demand.
 const TEXHEAP_PREALLOC_TARGET_POOL0: u32 = 3;
 const TEXHEAP_PREALLOC_TARGET_POOL2: u32 = 2;
+/// With [`TEXHEAP_PREALLOC_ROOMY`] of the card's budget free, the targets
+/// and low-water marks are these many blocks: a burst at speed placed more
+/// than three blocks of textures between two looks of the worker, and the
+/// heap the storage worker then made itself stood on the frame's path (a
+/// device wait of 1 to 3 ms in the longest frames).
+const TEXHEAP_PREALLOC_ROOMY_POOL0: u32 = 8;
+const TEXHEAP_PREALLOC_ROOMY_POOL2: u32 = 4;
+const TEXHEAP_PREALLOC_ROOMY: u64 = 8 << 30;
+
+/// The pools' spare-block targets now: roomy ones where the card has room.
+fn texheap_prealloc_targets() -> (u32, u32) {
+    match crate::cardmem::figures() {
+        Some(f) if f.budget.saturating_sub(f.used) >= TEXHEAP_PREALLOC_ROOMY => {
+            (TEXHEAP_PREALLOC_ROOMY_POOL0, TEXHEAP_PREALLOC_ROOMY_POOL2)
+        }
+        _ => (TEXHEAP_PREALLOC_TARGET_POOL0, TEXHEAP_PREALLOC_TARGET_POOL2),
+    }
+}
 
 const TEXHEAP_WORK_SPARES: u8 = 1 << 0;
 const TEXHEAP_WORK_POOL0: u8 = 1 << 1;
@@ -102,6 +130,11 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 static SPARES: AtomicU64 = AtomicU64::new(crate::cardmem::SPARES_TIGHT as u64);
 static PREALLOC_NUDGE_OPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn trace_texture_placement() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    larp_tracy::connected() && *TRACE.get_or_init(|| std::env::var_os("LARP_TRACY_TEXHEAP").is_some_and(|v| v == "1"))
+}
 
 /// Pure headroom gate deciding whether background `texheap` 64 MiB block
 /// pre-allocation is permitted given VRAM figures and commit pressure.
@@ -123,10 +156,10 @@ pub(crate) fn texheap_prealloc_headroom_ok(
 /// capped by the currently configured `spares` limit so D3D12MA never destroys
 /// a freshly pre-warmed block on release.
 #[inline]
-const fn texheap_prealloc_target_spares(pool_idx: u32, current_spares: u64) -> u32 {
+const fn texheap_prealloc_target_spares(pool_idx: u32, current_spares: u64, targets: (u32, u32)) -> u32 {
     let want = match pool_idx {
-        0 => TEXHEAP_PREALLOC_TARGET_POOL0 as u64,
-        2 => TEXHEAP_PREALLOC_TARGET_POOL2 as u64,
+        0 => targets.0 as u64,
+        2 => targets.1 as u64,
         _ => 0,
     };
     if current_spares < want {
@@ -195,6 +228,8 @@ fn texheap_worker_loop() {
     };
 
     let mut applied_spares: u64 = u64::MAX;
+    let direct = std::env::var_os("LARP_TEX_DIRECT_PREWARM").is_some_and(|v| v == "1");
+    tracing::info!(direct, "texheap: prewarm texture heaps outside the pool lock");
 
     loop {
         let mask = {
@@ -225,18 +260,20 @@ fn texheap_worker_loop() {
             continue;
         }
 
+        let targets = texheap_prealloc_targets();
+        let roomy = targets.0 > TEXHEAP_PREALLOC_TARGET_POOL0;
         for &(bit, pool_idx, low_water, max_iters) in &[
             (
                 TEXHEAP_WORK_POOL0,
                 0u32,
-                TEXHEAP_PREALLOC_LOW_WATER_POOL0,
-                TEXHEAP_PREALLOC_TARGET_POOL0,
+                if roomy { u64::from(targets.0) * BLOCK } else { TEXHEAP_PREALLOC_LOW_WATER_POOL0 },
+                targets.0,
             ),
             (
                 TEXHEAP_WORK_POOL2,
                 2u32,
-                TEXHEAP_PREALLOC_LOW_WATER_POOL2,
-                TEXHEAP_PREALLOC_TARGET_POOL2,
+                if roomy { u64::from(targets.1) * BLOCK } else { TEXHEAP_PREALLOC_LOW_WATER_POOL2 },
+                targets.1,
             ),
         ] {
             if (mask & bit) == 0 {
@@ -257,7 +294,7 @@ fn texheap_worker_loop() {
                     unsafe { larp_d3d12ma_spares(allocator.0, spares) };
                     applied_spares = spares;
                 }
-                let target = texheap_prealloc_target_spares(pool_idx, spares);
+                let target = texheap_prealloc_target_spares(pool_idx, spares, targets);
                 if target == 0 || iter >= target {
                     break;
                 }
@@ -270,7 +307,8 @@ fn texheap_worker_loop() {
                     break;
                 }
                 // SAFETY: allocator is live; `larp_d3d12ma_prealloc_one` is thread-safe.
-                let made = unsafe { larp_d3d12ma_prealloc_one(allocator.0, pool_idx, target) };
+                let _zone = larp_tracy::zone!("texheap: prewarm an empty texture heap");
+                let made = unsafe { larp_d3d12ma_prealloc_one(allocator.0, pool_idx, target, direct.into()) };
                 if made == 0 {
                     break;
                 }
@@ -298,6 +336,8 @@ fn maybe_nudge_pool_prealloc(on_small: bool, force: bool) {
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let defer_budget = std::env::var_os("LARP_TEX_DEFER_ALLOC_BUDGET").is_some_and(|v| v == "1");
+            let unlocked_growth = std::env::var_os("LARP_TEX_UNLOCKED_GROWTH").is_some_and(|v| v == "1");
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -305,7 +345,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        BLOCK,
+                        defer_budget.into(),
+                        unlocked_growth.into(),
+                        &mut allocator,
+                    )
+                    .ok()?;
                     let spares = SPARES.load(Ordering::Acquire);
                     larp_d3d12ma_spares(allocator, spares);
                     Ok(Allocator(allocator))
@@ -314,6 +362,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             match made {
                 Ok(allocator) => {
                     tracing::info!(
+                        defer_budget,
+                        unlocked_growth,
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
                         BLOCK >> 20
@@ -354,15 +404,10 @@ pub(crate) fn desc1_eligible(desc: &D3D12_RESOURCE_DESC) -> bool {
             == 0
 }
 
-/// Full safety gate for placing a title texture via [`texture_desc1`] inside
-/// `texheap`'s unzeroed/recycled D3D12MA pools (`ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED`):
-/// - [`desc1_eligible`] (non-buffer, single-sample, `UNKNOWN` layout, non-RT/DS/UAV)
-/// - `castable_formats_len == 0` (avoids `GetResourceAllocationInfo` omitting
-///   `pCastableFormats`, which can underestimate `SizeInBytes`/`Alignment` and
-///   silently overlap adjacent textures in the same 64 MiB D3D12MA block)
-/// - `full_init_guaranteed` (caller guarantees all subresources from mip 0 are
-///   overwritten before any GPU read, preserving D3D12 committed zero-init for
-///   unwritten/partially-written title textures).
+/// Eligibility for a recycled piece sized by the original allocation query.
+/// Every subresource must be written before a GPU read because pieces can
+/// contain prior allocations' data. Castable resources require the separate
+/// query in [`texture_desc1`] to account for the full format list.
 #[inline]
 pub(crate) fn desc1_pool_eligible(
     desc: &D3D12_RESOURCE_DESC,
@@ -372,12 +417,71 @@ pub(crate) fn desc1_pool_eligible(
     full_init_guaranteed && castable_formats_len == 0 && desc1_eligible(desc)
 }
 
+/// A fully uploaded castable texture can also use the non-RT/DS pool when
+/// the driver can size it with its complete castable-format list.
+pub(crate) fn desc1_pool_candidate(
+    desc: &D3D12_RESOURCE_DESC,
+    castable_formats_len: usize,
+    full_init: bool,
+) -> bool {
+    if castable_formats_len == 0 {
+        return desc1_pool_eligible(desc, castable_formats_len, full_init);
+    }
+    if !full_init || !desc1_eligible(desc) {
+        return false;
+    }
+    static CASTABLE: OnceLock<bool> = OnceLock::new();
+    *CASTABLE.get_or_init(|| {
+        let on = std::env::var_os("LARP_TEX_POOL_CASTABLE").is_some_and(|v| v == "1");
+        tracing::info!(on, "placed textures: pool fully initialized castable textures");
+        on
+    })
+}
+
+/// Allocation requirements for an uncast texture on the host device, node
+/// mask 0. Retain the complete result for exact descriptions, including
+/// the separately queried 4 KiB alignment variant.
+pub(crate) fn allocation_info(
+    host: &crate::host::Host,
+    desc: D3D12_RESOURCE_DESC,
+) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALLOCATION_INFO {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_ALLOCATION_INFO;
+    let query = || {
+        let _zone = larp_tracy::zone!("texture: query host allocation size");
+        // SAFETY: plain device query on a live device.
+        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) }
+    };
+    if !cache_texture_sizes() {
+        return query();
+    }
+    type TextureSize = (D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO);
+    thread_local! {
+        static SIZES: std::cell::RefCell<Vec<TextureSize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(info) = SIZES.with(|sizes| {
+        sizes.borrow().iter().rev().find(|(key, _)| *key == desc).map(|&(_, info)| info)
+    }) {
+        return info;
+    }
+    let info = query();
+    if info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX && info.Alignment != 0 {
+        SIZES.with(|sizes| {
+            let mut sizes = sizes.borrow_mut();
+            if sizes.len() == 32 {
+                sizes.remove(0);
+            }
+            sizes.push((desc, info));
+        });
+    }
+    info
+}
+
 /// Places an eligible non-RT/DS title texture in `texheap`'s pre-warmed D3D12MA
 /// pools via `ID3D12Device10::CreatePlacedResource2`, preserving enhanced-barrier
 /// `layout` and `clear_value`.
 ///
-/// Returns `None` when disabled, ineligible, castable (`!castable_formats.is_empty()`),
-/// not guaranteed to be fully initialized before read (`!full_init_guaranteed`),
+/// Returns `None` when disabled, ineligible, a castable allocation cannot be sized,
+/// or not guaranteed to be fully initialized before read (`!full_init_guaranteed`),
 /// larger than [`BLOCK`] (`64 MiB`), or if placement fails, so the caller falls
 /// back cleanly to `CreateCommittedResource3`.
 #[track_caller]
@@ -393,23 +497,36 @@ pub(crate) fn texture_desc1(
     full_init_guaranteed: bool,
 ) -> Option<(ID3D12Resource, u64)> {
     if !crate::heaps::alloc_prewarm_opt_enabled()
-        || !desc1_pool_eligible(plain, castable_formats.len(), full_init_guaranteed)
+        || !desc1_pool_candidate(plain, castable_formats.len(), full_init_guaranteed)
     {
         return None;
     }
     let allocator = allocator(host)?;
-    // SAFETY: plain device query on a valid resource description.
-    let whole = unsafe { host.device.GetResourceAllocationInfo(0, &[*plain]) };
+    let casts = (!castable_formats.is_empty()).then_some(castable_formats);
+    let whole = if let Some(formats) = casts {
+        let device12 = device10.cast::<ID3D12Device12>().ok()?;
+        let count = u32::try_from(formats.len()).ok()?;
+        let list = formats.as_ptr();
+        // SAFETY: one resource description and one live list with `count` formats.
+        unsafe { device12.GetResourceAllocationInfo3(0, 1, desc1, Some(&count), Some(&list), None) }
+    } else {
+        allocation_info(host, *plain)
+    };
     if whole.SizeInBytes == u64::MAX || whole.Alignment == 0 || whole.SizeInBytes > BLOCK {
         return None;
     }
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let trace = trace_texture_placement();
+    let grow = {
+        let _zone = trace.then(|| larp_tracy::zone!("texheap: check desc1 placement budget"));
+        crate::cardmem::may_grow(BLOCK)
+    };
 
     let try_place = |size: u64, align: u64, on_small: bool, d1: &D3D12_RESOURCE_DESC1| -> Option<(ID3D12Resource, u32)> {
         let mut heap_raw = std::ptr::null_mut();
         let mut offset = 0u64;
         let mut piece_raw = std::ptr::null_mut();
         let mut how = 0u32;
+        let allocate = trace.then(|| larp_tracy::zone!("texheap: allocate desc1 heap piece", "bytes={size} alignment={align}"));
         // SAFETY: allocator is live; out pointers are valid.
         let hr = unsafe {
             larp_d3d12ma_alloc_piece(
@@ -424,6 +541,7 @@ pub(crate) fn texture_desc1(
                 &mut how,
             )
         };
+        drop(allocate);
         if hr.is_err() || heap_raw.is_null() || piece_raw.is_null() {
             return None;
         }
@@ -433,6 +551,7 @@ pub(crate) fn texture_desc1(
         // `ManuallyDrop` ensures we never call `Release` on the borrowed pointer.
         let heap_borrowed = std::mem::ManuallyDrop::new(unsafe { ID3D12Heap::from_raw(heap_raw) });
         let mut texture: Option<ID3D12Resource> = None;
+        let create = trace.then(|| larp_tracy::zone!("texheap: native CreatePlacedResource2", "bytes={size} alignment={align}"));
         // SAFETY: live heap from D3D12MA at `offset` matching `(size, align)`.
         let made = unsafe {
             device10.CreatePlacedResource2(
@@ -441,11 +560,13 @@ pub(crate) fn texture_desc1(
                 d1,
                 layout,
                 clear_value,
-                None,
+                casts,
                 &mut texture,
             )
         };
+        drop(create);
         let texture = made.ok().and(texture)?;
+        let _attach = trace.then(|| larp_tracy::zone!("texheap: attach desc1 heap piece"));
         // SAFETY: attaches `piece_unknown` so D3D12MA reclaims the piece when `texture` dies.
         if unsafe { texture.SetPrivateDataInterface(&PIECE_GUID, &piece_unknown) }.is_err() {
             return None;
@@ -453,11 +574,10 @@ pub(crate) fn texture_desc1(
         Some((texture, how))
     };
 
-    let (texture, bytes, how, saved) = if small_4k_eligible(plain, whole.SizeInBytes) {
+    let (texture, bytes, how, saved) = if casts.is_none() && small_4k_eligible(plain, whole.SizeInBytes) {
         let mut d4k = *plain;
         d4k.Alignment = SMALL_ALIGNMENT;
-        // SAFETY: plain device query on a valid resource description.
-        let s = unsafe { host.device.GetResourceAllocationInfo(0, &[d4k]) };
+        let s = allocation_info(host, d4k);
         if s.SizeInBytes != u64::MAX && s.Alignment == SMALL_ALIGNMENT && s.SizeInBytes < whole.SizeInBytes {
             let mut d1_4k = *desc1;
             d1_4k.Alignment = SMALL_ALIGNMENT;
@@ -493,6 +613,25 @@ pub(crate) fn texture_desc1(
     Some((texture, bytes))
 }
 
+pub(crate) fn cache_texture_sizes() -> bool {
+    static CACHE_SIZES: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&CACHE_SIZES, "LARP_TEX_SIZE_ONCE", "cache placed texture allocation sizes")
+}
+
+// The shim advances this stack-owned zone on the calling thread and retains no pointer.
+unsafe extern "C" fn texture_phase(data: *mut c_void, phase: u32) {
+    // SAFETY: texture passes its own live zone as the callback context.
+    let zone = unsafe { &mut *data.cast::<larp_tracy::Zone>() };
+    *zone = larp_tracy::Zone::off();
+    *zone = match phase {
+        1 => larp_tracy::zone!("texheap: query placed texture size"),
+        2 => larp_tracy::zone!("texheap: allocate placed texture piece"),
+        3 => larp_tracy::zone!("texheap: CreatePlacedResource"),
+        4 => larp_tracy::zone!("texheap: attach placed texture piece"),
+        _ => larp_tracy::Zone::off(),
+    };
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -502,11 +641,21 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let tracing_placement = trace_texture_placement();
+    let grow = {
+        let _zone = if tracing_placement {
+            larp_tracy::zone!("texheap: check placed texture budget")
+        } else {
+            larp_tracy::Zone::off()
+        };
+        crate::cardmem::may_grow(BLOCK)
+    };
+    let mut phase = larp_tracy::Zone::off();
+    let trace = tracing_placement.then_some(texture_phase as unsafe extern "C" fn(_, _));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -516,10 +665,13 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            cache_texture_sizes().into(),
             &mut texture,
             &mut bytes,
             &mut how,
             &mut saved,
+            trace,
+            (&raw mut phase).cast(),
         )
     };
     if made.is_err() || texture.is_null() {
@@ -554,16 +706,22 @@ pub(crate) fn texture(
         }
     }
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
 /// (the allocator's own counts); `None` before the first texture.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
+    static STATS_ONLY: OnceLock<bool> = OnceLock::new();
+    let stats_only = *STATS_ONLY.get_or_init(|| {
+        let on = std::env::var_os("LARP_TEX_STATS_ONLY").is_some_and(|v| v == "1");
+        tracing::info!(on, "texheap: read allocation statistics without refreshing the allocator budget");
+        on
+    });
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken, stats_only.into()) };
     Some([heaps, taken])
 }
 
@@ -572,12 +730,10 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
-    }
+    unsafe { larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled) };
+    let [all, _] = bytes()?;
     Some([count, pooled, all])
 }
 
@@ -650,9 +806,9 @@ mod tests {
         });
         assert!(!texheap_prealloc_headroom_ok(tight_vram, false));
 
-        assert_eq!(texheap_prealloc_target_spares(0, crate::cardmem::SPARES_ROOM as u64), 3);
-        assert_eq!(texheap_prealloc_target_spares(2, crate::cardmem::SPARES_ROOM as u64), 2);
-        assert_eq!(texheap_prealloc_target_spares(0, crate::cardmem::SPARES_TIGHT as u64), 2);
-        assert_eq!(texheap_prealloc_target_spares(1, crate::cardmem::SPARES_ROOM as u64), 0);
+        assert_eq!(texheap_prealloc_target_spares(0, crate::cardmem::SPARES_ROOM as u64, (TEXHEAP_PREALLOC_TARGET_POOL0, TEXHEAP_PREALLOC_TARGET_POOL2)), 3);
+        assert_eq!(texheap_prealloc_target_spares(2, crate::cardmem::SPARES_ROOM as u64, (TEXHEAP_PREALLOC_TARGET_POOL0, TEXHEAP_PREALLOC_TARGET_POOL2)), 2);
+        assert_eq!(texheap_prealloc_target_spares(0, crate::cardmem::SPARES_TIGHT as u64, (TEXHEAP_PREALLOC_TARGET_POOL0, TEXHEAP_PREALLOC_TARGET_POOL2)), 2);
+        assert_eq!(texheap_prealloc_target_spares(1, crate::cardmem::SPARES_ROOM as u64, (TEXHEAP_PREALLOC_TARGET_POOL0, TEXHEAP_PREALLOC_TARGET_POOL2)), 0);
     }
 }

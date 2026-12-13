@@ -113,9 +113,16 @@ const fn alloc_reset_offload_opt_enabled() -> bool {
 }
 
 const RESET_QUEUE_CAP: usize = 256;
+const RESERVE: [usize; 2] = [16, 4];
+
+#[derive(Default)]
+struct ResetWork {
+    pending: VecDeque<Arc<Pooled>>,
+    refill: [bool; 2],
+}
 
 struct ResetOffload {
-    queue: Mutex<VecDeque<Arc<Pooled>>>,
+    queue: Mutex<ResetWork>,
     wake: Condvar,
 }
 
@@ -127,23 +134,30 @@ fn reset_offload() -> Option<&'static ResetOffload> {
     }
     *RESET_OFFLOAD.get_or_init(|| {
         let state: &'static ResetOffload = Box::leak(Box::new(ResetOffload {
-            queue: Mutex::new(VecDeque::with_capacity(64)),
+            queue: Mutex::new(ResetWork { pending: VecDeque::with_capacity(64), ..ResetWork::default() }),
             wake: Condvar::new(),
         }));
         match std::thread::Builder::new()
             .name("larp-alloc-reset".into())
             .spawn(move || {
                 loop {
-                    let pooled = {
+                    let work = {
                         let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(p) = q.pop_front() {
-                                break p;
+                            if let Some(p) = q.pending.pop_front() {
+                                break Ok(p);
+                            }
+                            if let Some(kind) = q.refill.iter().position(|&need| need) {
+                                q.refill[kind] = false;
+                                break Err(kind);
                             }
                             q = state.wake.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    free_inline(pooled);
+                    match work {
+                        Ok(pooled) => free_inline(pooled),
+                        Err(kind) => refill(kind),
+                    }
                 }
             }) {
             Ok(_) => Some(state),
@@ -156,6 +170,7 @@ fn reset_offload() -> Option<&'static ResetOffload> {
 }
 
 fn free_inline(pooled: Arc<Pooled>) {
+    let _zone = larp_tracy::zone!("allocator: reset retired allocator");
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -166,14 +181,30 @@ fn free_inline(pooled: Arc<Pooled>) {
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
+/// Keeps these allocators ready before a recording or copy burst asks for
+/// them. A full pool needs no device call, and retired leases get priority.
+fn refill(kind: usize) {
+    for _ in 0..RESERVE[kind] {
+        if FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].len() >= RESERVE[kind] {
+            return;
+        }
+        let Ok(pooled) = make(kind) else { return };
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free[kind].push(pooled);
+    }
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     if let Some(offload) = reset_offload() {
-        let mut q = offload.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < RESET_QUEUE_CAP {
-            let was_empty = q.is_empty();
-            q.push_back(pooled);
+        let mut q = {
+            let _zone = larp_tracy::zone!("allocator: wait for retired queue");
+            offload.queue.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        if q.pending.len() < RESET_QUEUE_CAP {
+            let was_empty = q.pending.is_empty();
+            q.pending.push_back(pooled);
             drop(q);
             if was_empty {
                 offload.wake.notify_one();
@@ -194,7 +225,7 @@ impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
+        for pooled in self.by_kind.iter_mut().flat_map(|allocators| allocators.drain(..)) {
             let mut state = lock(&pooled);
             state.taken = false;
             if state.leases == 0 {
@@ -249,7 +280,10 @@ fn open_with<T>(
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
+    let made = {
+        let _zone = larp_tracy::zone!("allocator: D3D12 list reset or creation");
+        with(&lease.pooled.allocator)?
+    };
     Ok((lease, made))
 }
 
@@ -271,15 +305,29 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let mut kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
-    if kept.is_none()
-        && let Some(offload) = reset_offload()
-    {
+    let _zone = larp_tracy::zone!("allocator: take from pool");
+    static RESERVE_ON: OnceLock<bool> = OnceLock::new();
+    let reserve = *RESERVE_ON.get_or_init(|| std::env::var_os("LARP_ALLOC_RESERVE").is_some_and(|value| value == "1"));
+    let (mut kept, available) = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = &mut free[kind];
+        (pool.pop(), pool.len())
+    };
+    if (kept.is_none() || (reserve && available < RESERVE[kind])) && let Some(offload) = reset_offload() {
         let pending = {
             let mut q = offload.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.iter().position(|p| p.kind == kind).and_then(|i| q.remove(i))
+            if reserve && !q.refill[kind] {
+                q.refill[kind] = true;
+                offload.wake.notify_one();
+            }
+            if kept.is_none() {
+                q.pending.iter().position(|p| p.kind == kind).and_then(|i| q.pending.remove(i))
+            } else {
+                None
+            }
         };
         if let Some(p) = pending {
+            let _zone = larp_tracy::zone!("allocator: reset pending allocator inline");
             // SAFETY: popped from reset queue; no lease or thread holds it.
             if let Err(e) = unsafe { p.allocator.Reset() } {
                 crate::host::fail(format_args!("a command allocator did not reset ({e})"));
@@ -290,19 +338,22 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     }
     let pooled = match kept {
         Some(p) => p,
-        None => {
-            let Some(host) = crate::host::host() else {
-                return Err(windows::core::Error::empty());
-            };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
-        }
+        None => make(kind)?,
     };
     lock(&pooled).taken = taken;
     Ok(pooled)
+}
+
+fn make(kind: usize) -> windows::core::Result<Arc<Pooled>> {
+    let _zone = larp_tracy::zone!("allocator: create allocator");
+    let Some(host) = crate::host::host() else {
+        return Err(windows::core::Error::empty());
+    };
+    crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+    // SAFETY: plain object creation.
+    let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+    COUNTS[ALIVE].fetch_add(1, Relaxed);
+    Ok(Arc::new(Pooled { allocator, kind, state: Mutex::default() }))
 }
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this

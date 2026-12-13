@@ -63,7 +63,7 @@
 //! bits 0-2, one more when the class key is 0x10000000 or above); a count of
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -227,6 +227,19 @@ impl At {
             self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
         } else {
             layer::not_read(u64::from(size));
+        }
+    }
+    /// Read and issue a complete whole-range change, or publish its
+    /// already-filled texture in one handles-lock transaction.
+    fn read_whole(&self, handle: u64, texinfo: usize, first: u32, bytes: u32) {
+        static COMBINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *COMBINE.get_or_init(|| std::env::var_os("LARP_MIP_ISSUE_KEPT").is_some_and(|value| value == "1"))
+            && layer::issue_kept(handle)
+        {
+            layer::not_read(u64::from(bytes));
+        } else {
+            self.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
+            layer::issued(handle);
         }
     }
     fn take_storage(&self, texture: u64, from: u64) {
@@ -495,21 +508,15 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
-/// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
 fn small(size: u32) -> bool {
     size as u16 != 0
 }
 
-/// A handle for the class's texture at `texinfo`: `kind`, from level entry
+/// A range for the class's texture at `texinfo`: `kind`, from level entry
 /// `first`, of `size` bytes asked; `hash` the texinfo's name hash.
-fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: u32, hash: u64) -> u64 {
+fn range_for(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: u32, hash: u64) -> Range {
     let mut desc = Block::<56>::new();
     t.d3d_desc(&mut desc, class.desc(), 8);
     let cpu_read = hash == t.m.globals.readback_hash;
@@ -529,7 +536,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         && flags13 >= 0
         && flags12 & 0x10 == 0
         && first != u32::from(levels).wrapping_sub(1);
-    let range = Range {
+    Range {
         kind,
         texinfo,
         // SAFETY: the class entry's first qword.
@@ -540,23 +547,26 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         cpu_read,
         shifted,
         content: t.content(texinfo),
-    };
-    let handle = layer::hand_out(&range);
-    if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
     }
-    handle
 }
 
-/// A whole handle of `size` (rounded) bytes, counted: a small one at its
-/// size into `counter`.
-fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
-    let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
+/// Start a whole-range read on an existing texture. The job is locked by
+/// the title. Only its memory field changes before the read is issued.
+fn replace_whole(t: &At, entry: Entry, texinfo: usize, class: Class, first: u32, counter: &mut i32) {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: replace whole"));
+    let bytes = u32::from(class.pages(first)) << 12;
+    let size = t.round_size(bytes);
+    let range = range_for(t, Kind::Whole, texinfo, class, first, size, t.name_hash(texinfo));
+    let (handle, issued) = layer::hand_out_whole(&range);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
         *counter = counter.wrapping_add(size as i32);
     }
-    handle
+    entry.set_memory(handle);
+    if issued {
+        layer::not_read(u64::from(bytes));
+    } else {
+        t.read_whole(handle, texinfo, first, bytes);
+    }
 }
 
 /// Releases `handle`, a whole range the title gives back at `size`
@@ -567,9 +577,7 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
         warn(Warn::NotHandle, || format!("a whole range given back is no handle ({handle:#x})"));
         return None;
     }
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    layer::release(handle);
+    let counted = layer::release_size(handle).filter(|&bytes| small(bytes));
     match counted {
         Some(bytes) if bytes != size => {
             warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
@@ -590,7 +598,6 @@ fn release_in_place(handle: u64) {
         warn(Warn::NotHandle, || format!("an in-place range given back is no handle ({handle:#x})"));
         return;
     }
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     layer::release(handle);
 }
 
@@ -609,6 +616,7 @@ fn set_levels(handle: u64, first: u32) {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: residency update"));
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -658,17 +666,12 @@ extern "system" fn residency_update(job: u64) -> u64 {
                     // 0x140122E98: a drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
                     if w >= 1 && n >= w {
-                        let first = class.first(w);
-                        let bytes = u32::from(class.pages(first)) << 12;
-                        let size = t.round_size(bytes);
-                        let handle = hand_out_whole(t, texinfo, class, first, size, t.name_hash(texinfo), &mut counter);
-                        entry.set_memory(handle);
-                        // 0x140122F1B (none for a set the layer has on
-                        // the card)
-                        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
-                        layer::issued(handle);
+                        replace_whole(t, entry, texinfo, class, class.first(w), &mut counter);
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
+                } else if cur != 0 && n >= w {
+                    // 0x140123015: whole -> whole. No slot transfer.
+                    replace_whole(t, entry, texinfo, class, class.first(w), &mut counter);
                 } else {
                     if cur == 0 {
                         let texture = if n >= w {
@@ -680,7 +683,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                             // title placed the texture at its range plus
                             // class+48; nothing is added to a handle.
                             let hash = t.name_hash(texinfo);
-                            let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
+                            let handle = layer::hand_out(&range_for(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash));
                             let view = u64::from(class.size().wrapping_sub(u32::from(class.base())));
                             // 0x140122FF3
                             t.create_texture(hash, class, handle, view)
@@ -689,15 +692,10 @@ extern "system" fn residency_update(job: u64) -> u64 {
                             unreached(0x1_4012_3060, "tex_create gave no texture for a mip slot");
                         }
                         entry.set_memory(texture);
-                    } else if n >= w {
-                        // 0x140123015: whole -> whole.
-                        let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
-                        let handle = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
-                        entry.set_memory(handle);
                     } else if n >= cur {
                         // 0x140122E62: whole -> in place.
                         let hash = t.name_hash(texinfo);
-                        let handle = hand_out(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash);
+                        let handle = layer::hand_out(&range_for(t, Kind::InPlace, texinfo, class, class.first(w), class.size(), hash));
                         entry.set_memory(handle);
                     }
                     // 0x14012306D (in place -> in place: the memory as it is).
@@ -737,9 +735,13 @@ extern "system" fn residency_update(job: u64) -> u64 {
 /// `view` bytes (`size` when 0). The title's allocation could fail and give
 /// no texture; a handle is never 0.
 fn fresh_range(t: &At, texinfo: usize, first: u32, size: u32, view: u32, counter: &mut i32) -> u64 {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: fresh range"));
     let class = t.class(texinfo);
     let hash = t.name_hash(texinfo);
-    let handle = hand_out_whole(t, texinfo, class, first, size, hash, counter);
+    let handle = layer::hand_out(&range_for(t, Kind::Whole, texinfo, class, first, size, hash));
+    if small(size) {
+        *counter = counter.wrapping_add(size as i32);
+    }
     let view = if view != 0 { view } else { size };
     // 0x145204E12
     t.create_texture(hash, class, handle, u64::from(view))
@@ -767,6 +769,7 @@ fn slot_takes(t: &At, slot: Slot, memory: u64) {
 /// makes none of the reads; the rest is as the title's (the job's stamp,
 /// lists and the pool's count are the residency update's, unchanged).
 fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: commit levels"));
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
@@ -794,8 +797,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
         // 0x1443C4BD8
-        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
-        layer::issued(handle);
+        t.read_whole(handle, texinfo, first, bytes);
         return;
     }
     let (handle, held) = if cur == 0 {
@@ -859,6 +861,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
 /// the texture; a drop in place shrinks the handle's level set (the title
 /// unmapped the dropped levels' pages, pager op 5 per slice).
 fn drop_levels(t: &At, texinfo: usize, entry: Entry, counter: &mut i32) {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: drop levels"));
     let slot = t.slot(texinfo);
     let (cur, w) = (entry.cur(), entry.wanted());
     if cur == 0 && w == 0 {
@@ -928,6 +931,7 @@ fn free_texture_va(texture: u64) {
 /// job whose memory changed gives the old memory back (entry +8) after its
 /// swap-in; the slot's counters and view as the title's.
 extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: release levels"));
     let t = at();
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     let cur = entry.cur();
@@ -1036,6 +1040,7 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
 /// old one for its release (the title rounded an old in-place address down
 /// to 64 KiB; a handle is kept as it is). The view as the title's.
 extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
+    let _mip_time = larp_tracy::mip_timing().then(|| larp_tracy::zone!("phase 64: swap in"));
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     #[cfg(feature = "diagnostics")]
     let w = entry.wanted();
@@ -1512,10 +1517,11 @@ extern "system" fn readback_once() -> u64 {
             warn(Warn::Reader, || format!("the CPU reader's texture's memory is no handle ({handle:#x})"));
             return 0;
         }
-        if !CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).contains(&handle) {
+        let (cpu_read, image) = layer::cpu_image_status(handle);
+        if !cpu_read {
             warn(Warn::Reader, || format!("the CPU reader's texture's handle {handle:#x} was not handed out for it"));
         }
-        let Some(image) = layer::cpu_image(handle) else {
+        let Some(image) = image else {
             if NO_IMAGE.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::debug!("mips: the CPU reader's texture has no plain image yet; it is asked again at the next call");
             }
@@ -2013,7 +2019,7 @@ extern "system" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
 
 /// A layout object of the layer's for a plain image, from a description
 /// block of the kind the title's `tex_xg_layout_create_q` takes: +0 the
-/// texture's `rage_tex_desc` (+0 width, +2 height, +4 depth or array, +6
+/// texture's `tex_desc` (+0 width, +2 height, +4 depth or array, +6
 /// dimension, +7 format, +0xA levels), +16 the level, +20 the slice (+24 the
 /// bind and +28 the kind, which a plain image does not need). Its measures
 /// are the title's for the level's plain image (`tex_xg_layout_init_q`: the

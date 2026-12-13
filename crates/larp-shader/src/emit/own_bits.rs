@@ -63,6 +63,7 @@ const MASK: Why = "a wave OR over a mask a running lane may be outside";
 pub(super) struct OwnBits {
     /// Wave ORs (the values their sections leave) a host wave may take over its own lanes.
     pub totals: HashSet<Value>,
+    pub steps: Vec<Step>,
     /// VGPR values of those loops that every lane of a host wave holds alike (the bits still
     /// to visit): a first-lane read of one is the lane's own value.
     pub alike: HashSet<Value>,
@@ -740,9 +741,85 @@ impl Ctx<'_> {
     }
 }
 
+/// The irradiance kernel copies a wave64 light mask to an EXEC-guarded VGPR, reads it
+/// from the first active lane, removes one bit in scalar registers and copies it back.
+/// Keep a separate, unguarded scalar phi beside the original VGPR phi. Inactive lanes
+/// retain the old VGPR as before. The cross-wave OR and the order of lights stay intact.
+#[derive(Debug)]
+pub(super) struct Step {
+    pub phi: Value,
+    pub copies: [(usize, usize); 2],
+    pub read: (usize, usize),
+}
+
+impl Ctx<'_> {
+    fn step(&self, b: usize, total: Value, mask: Value, all: &[bool]) -> Option<Step> {
+        let p = self.p;
+        let st = self.st;
+        let entry = *st.masks.get(&mask)?;
+        let [.., cmp, branch] = &p.blocks[b].insts[..] else { return None };
+        let Exit::Branch { not_taken: init, .. } = p.blocks[b].exit else { return None };
+        // Nonzero OR implies at least one contributor in EXEC, even when an entire
+        // host wave is inactive. Never replace a read with empty EXEC.
+        if cmp.name() != "s_cmp_eq_u32" || other(cmp, total) != Some(Arg::K(0))
+            || branch.name() != "s_cbranch_scc1" || p.blocks[init].preds != [b]
+        {
+            return None;
+        }
+        let Exit::Jump(h) = p.blocks[init].exit else { return None };
+        let header = &p.blocks[h];
+        let [start, back] = header.preds[..] else { return None };
+        if start != init || ![b, start, h, back].into_iter().all(|q| all[q])
+            || !self.dominates(h, back)
+        {
+            return None;
+        }
+        let read = (h, header.insts.iter().position(|i| i.name() == "v_readfirstlane_b32")?);
+        let [Arg::Val(src)] = args(self.inst(read))[..] else { return None };
+        let phi = header.phis.iter().find(|ph| ph.value == src && matches!(ph.reg, Reg::V(_)))?;
+        let [first, later] = phi.args[..] else { return None };
+        let copies = [*self.def.get(&first)?, *self.def.get(&later)?];
+        let guard = st.guards[h][read.1]?;
+        if copies != [(start, 0), (back, 0)]
+            || st.guards[start][0] != Some(entry) || st.guards[back][0] != Some(guard)
+            || copies.iter().any(|&site| self.inst(site).name() != "v_mov_b32")
+            || args(self.inst(copies[0])) != [Arg::Val(total)]
+        {
+            return None;
+        }
+        // EXEC on the initial edge is the mask of contributors. On every back
+        // edge it is the same EXEC as on the preceding read.
+        if entry != guard && !header.phis.iter().any(|ph| {
+            ph.reg == Reg::S(EXEC) && st.masks.get(&ph.value) == Some(&guard)
+                && st.phi_masks.get(&ph.value).is_some_and(|a| a == &[entry, guard])
+        }) {
+            return None;
+        }
+        // The next scalar must depend only on the current scalar and constants.
+        let cur = result(self.inst(read))?;
+        let [Arg::Val(next)] = args(self.inst(copies[1]))[..] else { return None };
+        let op = |v, name| {
+            let &site = self.def.get(&v)?;
+            let i = self.inst(site);
+            (all[site.0] && i.name() == name).then_some(i)
+        };
+        let Arg::Val(bit) = other(op(next, "s_xor_b32")?, cur)? else { return None };
+        let [Arg::K(1), Arg::Val(shift)] = args(op(bit, "s_lshl_b32")?)[..] else { return None };
+        let idx = match args(op(shift, "s_and_b32")?)[..] {
+            [Arg::K(31), Arg::Val(x)] | [Arg::Val(x), Arg::K(31)] => x,
+            _ => return None,
+        };
+        if args(op(idx, "s_ff1_i32_b32")?) != [Arg::Val(cur)] {
+            return None;
+        }
+        Some(Step { phi: src, copies, read })
+    }
+}
+
 /// The wave ORs of `p` that only steer a loop over each lane's own bits (see the module
 /// notes).
-pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
+pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> OwnBits {
+    let steps = super::by_hash::light_mask(super::by_hash::current_hash());
     let mut out = OwnBits::default();
     let mut ctx: Option<Ctx> = None;
     for b in 0..p.blocks.len() {
@@ -766,6 +843,8 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
                 if let Ok(alike) = ctx.site(b, t, x, mask) {
                     out.totals.insert(t);
                     out.alike.extend(alike);
+                } else if steps && let Some(step) = ctx.step(b, t, mask, all) {
+                    out.steps.push(step);
                 }
             }
         }

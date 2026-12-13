@@ -43,8 +43,8 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Live allocations by address: their lengths and allocation generations.
+static LIVE: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -85,8 +85,20 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, u64)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Committed heaps stay mapped for the run except the on-demand WC heap.
+/// There a decommit discards write-watch state. Only reuse a snapshot in
+/// the same live allocation. Never wait on the allocator from upload code.
+pub(crate) fn upload_generation(at: usize, len: usize) -> Option<u64> {
+    if !in_range(at) {
+        return Some(0);
+    }
+    let allocations = LIVE.try_lock().ok()?;
+    let (&base, &(size, generation)) = allocations.range(..=at).next_back()?;
+    (at.checked_add(len)? <= base.checked_add(size)?).then_some(generation)
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
@@ -98,7 +110,10 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    let next = GENERATION.load(Relaxed) + 1;
+    GENERATION.store(next, Relaxed);
+    live.insert(at, (len, next));
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
@@ -122,10 +137,10 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some((len, _)) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));

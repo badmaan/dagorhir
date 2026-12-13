@@ -1,7 +1,8 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size by default. Set `LARP_CAPTURE_FULL_RES=1` to preserve every pixel
+//! of the presented image. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -293,6 +294,7 @@ enum BurstTrigger {
 struct BurstConfig {
     count: u64,
     trigger: BurstTrigger,
+    unique_files: bool,
 }
 
 /// Set to `true` by the lightweight `larp-burst-watch` thread once
@@ -302,14 +304,22 @@ static BURST_TRIGGERED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Latched first frame number of a file-triggered burst (`u64::MAX` until triggered).
 static BURST_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// Count of burst PNG files finished writing to disk (used to emit `burst.done`
-/// only after all `count` burst PNGs have been flushed).
+/// Count of finished burst PNG jobs (used to publish the result after every job).
 static BURST_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BURST_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct BurstOutput {
+    total: u64,
+    start: Option<u64>,
+}
 
 /// Consecutive-frame burst configuration (`LARP_CAPTURE_BURST=<N>`, optional
 /// `LARP_CAPTURE_BURST_OFFSET=<M>`, default 120 frames after live 3D start, or
 /// `LARP_CAPTURE_BURST_TRIGGER=file` to arm an end-of-run capture triggered by
 /// creating `<LARP_CAPTURE>/burst.trigger` after the timed FPS window).
+/// `LARP_CAPTURE_BURST_UNIQUE=1` prefixes burst output with its first frame
+/// number so another burst from the same process can never overwrite it.
 /// Returns `Some(BurstConfig)` when enabled, `None` when unset (zero overhead).
 fn burst_config() -> Option<BurstConfig> {
     static BURST: std::sync::OnceLock<Option<BurstConfig>> = std::sync::OnceLock::new();
@@ -318,6 +328,7 @@ fn burst_config() -> Option<BurstConfig> {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&n| n > 0)?;
+        let unique_files = std::env::var_os("LARP_CAPTURE_BURST_UNIQUE").is_some_and(|v| v == "1");
         let trigger_file = std::env::var("LARP_CAPTURE_BURST_TRIGGER")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("file"));
@@ -340,6 +351,7 @@ fn burst_config() -> Option<BurstConfig> {
             Some(BurstConfig {
                 count,
                 trigger: BurstTrigger::File,
+                unique_files,
             })
         } else {
             let offset = std::env::var("LARP_CAPTURE_BURST_OFFSET")
@@ -349,6 +361,7 @@ fn burst_config() -> Option<BurstConfig> {
             Some(BurstConfig {
                 count,
                 trigger: BurstTrigger::Offset(offset),
+                unique_files,
             })
         }
     })
@@ -467,28 +480,39 @@ pub(crate) fn wanted(n: u64) -> bool {
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n` (or
 /// `frame-0001.png .. frame-NNNN.png` when part of a `LARP_CAPTURE_BURST`).
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    if let Some(slot) = burst_slot(n) {
-        let burst_total = burst_config().map(|c| c.count);
-        save_as(&format!("frame-{slot:04}"), width, height, pitch, bgra, rows, burst_total);
+    if let Some((slot, config)) = burst_slot(n).zip(burst_config()) {
+        let start = config.unique_files.then(|| n - (slot - 1));
+        let name = match start {
+            Some(first) => format!("burst-{first}-frame-{slot:04}"),
+            None => format!("frame-{slot:04}"),
+        };
+        save_as(&name, width, height, pitch, bgra, rows, Some(BurstOutput { total: config.count, start }));
     } else {
         save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows, None);
     }
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], burst_total: Option<u64>) {
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], burst: Option<BurstOutput>) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    static FULL_RES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let step = if *FULL_RES.get_or_init(|| std::env::var_os("LARP_CAPTURE_FULL_RES").is_some_and(|v| v == "1")) {
+        1
+    } else {
+        2
+    };
+    let (w, h) = ((width / step).max(1), (height / step).max(1));
+    let step = step as usize;
+    // Filter byte 0 per row, then RGB bytes from the selected pixels.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -497,7 +521,6 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let path = folder.join(format!("{name}.png"));
-    let done_dir = folder.to_path_buf();
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
@@ -510,27 +533,51 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         chunk(&mut png, b"IDAT", idat);
         chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
+        let result = std::fs::write(&path, png);
+        match &result {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
-        if let Some(total) = burst_total {
-            let written = BURST_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-            if written >= total {
-                // Re-arm file-triggered bursts BEFORE writing `burst.done` so
-                // multi-phase single-session harnesses (e.g. `-ChainWholeMapSlew`)
-                // can trigger a subsequent burst immediately after seeing `burst.done`.
-                if matches!(burst_config().map(|c| c.trigger), Some(BurstTrigger::File)) {
-                    BURST_WRITTEN.store(0, std::sync::atomic::Ordering::Release);
-                    BURST_START.store(u64::MAX, std::sync::atomic::Ordering::Release);
-                    BURST_TRIGGERED.store(false, std::sync::atomic::Ordering::Release);
-                }
-                let _ = std::fs::write(done_dir.join("burst.done"), format!("frames={total}\n"));
-            }
+        if let Some(burst) = burst {
+            finish_burst_job(folder, burst, result.is_err());
         }
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+        if let Some(burst) = burst {
+            finish_burst_job(folder, burst, true);
+        }
+    }
+}
+
+fn finish_burst_job(folder: &std::path::Path, burst: BurstOutput, failed: bool) {
+    use std::sync::atomic::Ordering;
+
+    if failed {
+        BURST_FAILED.fetch_add(1, Ordering::Relaxed);
+    }
+    if BURST_WRITTEN.fetch_add(1, Ordering::AcqRel) + 1 != burst.total {
+        return;
+    }
+    let failures = BURST_FAILED.swap(0, Ordering::Relaxed);
+    let frames = burst.total - failures;
+    let name = match burst.start {
+        Some(first) => format!("burst-{first}.done"),
+        None => "burst.done".to_string(),
+    };
+    let mut result = format!("frames={frames}\n");
+    if failures != 0 {
+        result.push_str(&format!("failed={failures}\n"));
+    }
+    // Rearm before publishing the marker so watchers can request the next burst immediately.
+    if matches!(burst_config().map(|c| c.trigger), Some(BurstTrigger::File)) {
+        BURST_WRITTEN.store(0, Ordering::Release);
+        BURST_START.store(u64::MAX, Ordering::Release);
+        BURST_TRIGGERED.store(false, Ordering::Release);
+    }
+    let path = folder.join(name);
+    if let Err(error) = std::fs::write(&path, result) {
+        tracing::warn!(%error, path = %path.display(), "capture: burst result not saved");
     }
 }
 

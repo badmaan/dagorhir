@@ -17,6 +17,7 @@ use larp_hle::heapfeed::{self, Event};
 /// instance-map probe (a detour on the fill the `view_finished` hook's
 /// function calls).
 mod view_guard;
+mod close_suffix;
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -177,6 +178,29 @@ impl Marks {
     }
 }
 
+// Retail routine: return (address + length - 1), issuing CLWB on
+// each overlapping line. No fence, helper calls or other side effects.
+// Check the full routine before its entry is hooked.
+const WRITEBACK_BODY: [u8; 30] = [
+    0x48, 0x8d, 0x44, 0x0a, 0xff, 0x48, 0x83, 0xe1, 0xc0, 0x0f,
+    0x1f, 0x80, 0, 0, 0, 0, 0x66, 0x0f, 0xae, 0x31, 0x48, 0x83,
+    0xc1, 0x40, 0x48, 0x39, 0xc1, 0x76, 0xf3, 0xc3,
+];
+static STAGED_WRITEBACK: OnceLock<bool> = OnceLock::new();
+
+fn staged_result(address: usize, len: usize) -> Option<u64> {
+    if len >= 64 * 1024 && STAGED_WRITEBACK.get() == Some(&true)
+        && heapfeed::staged_source(address, len)
+    {
+        // Keep the entire announcement, ownership exclusions and job
+        // mark. The graphics card consumes a different allocation.
+        fence(Ordering::SeqCst);
+        Some(address.wrapping_add(len).wrapping_sub(1) as u64)
+    } else {
+        None
+    }
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
@@ -199,6 +223,14 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
                 MARKS.job_wrote(i, base, address + len);
             }
         }
+    }
+    if let Some(end) = staged_result(address, len) {
+        let _zone = larp_tracy::zone!("heap feed: staged writeback complete", "bytes={len}");
+        return end;
+    }
+    if len >= 64 * 1024 {
+        let _zone = larp_tracy::zone!("heap feed: original cache line loop", "bytes={len}");
+        return original(address, len);
     }
     original(address, len)
 }
@@ -326,13 +358,13 @@ fn print_seen() {
 }
 
 /// Each page on the freed chains of a batch's entries, the pages the title
-/// releases with the batch: `each(pool, memory, page size)`.
+/// releases with the batch: `each(pool, record, memory, page size)`.
 ///
 /// # Safety
 /// `batch` is a submit batch the title passed to an enqueue or a discard,
 /// alive for the call, laid out as the table says; `t` is the table of the
 /// image at `image`.
-unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMut(Option<&Pool>, usize, usize)) {
+unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMut(Option<&Pool>, usize, usize, usize)) {
     let tp = &t.transient;
     // SAFETY: by the contract.
     unsafe { walk_pages(t, image, batch, tp.entry_freed_at, tp.page_next_at, each) };
@@ -350,7 +382,7 @@ unsafe fn walk_pages(
     batch: usize,
     head_at: usize,
     next_at: usize,
-    mut each: impl FnMut(Option<&Pool>, usize, usize),
+    mut each: impl FnMut(Option<&Pool>, usize, usize, usize),
 ) {
     let tp = &t.transient;
     let pool = MARKS.pool(t, image);
@@ -379,7 +411,7 @@ unsafe fn walk_pages(
                     seen(WALK_STOPPED, 1);
                     return;
                 }
-                each(pool, load(record + tp.page_memory_at), page);
+                each(pool, record, load(record + tp.page_memory_at), page);
                 record = load(record + next_at);
             }
             entry = load(entry + tp.entry_next_at);
@@ -388,14 +420,15 @@ unsafe fn walk_pages(
 }
 
 /// The pages on the freed chains of a batch's entries are final: each goes
-/// up whole, or below its mark if it was kicked (the bytes above went up
+/// up whole, except a proven unused page prefix or bytes above its mark
+/// if it was kicked (the bytes above went up
 /// at the kicks), and its mark is forgotten.
 ///
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
     // SAFETY: by the contract.
-    unsafe { walk_freed(t, image, batch, release_page) };
+    unsafe { final_pages(t, image, batch, false, |_| {}) };
 }
 
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
@@ -441,11 +474,8 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     let mut freed = Vec::new();
     // SAFETY: by the contract.
     unsafe {
-        walk_freed(t, image, batch, |pool, memory, page| {
-            freed.push(memory);
-            release_page(pool, memory, page);
-        });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+        final_pages(t, image, batch, true, |memory| freed.push(memory));
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, _, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
                 heapfeed::written(memory, page, Event::TransientRetired);
             }
@@ -462,11 +492,38 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
 }
 
-/// One released page at `memory`, `page` bytes.
-fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
+/// Visit the same freed chain and consume each cursor once. All reads
+/// finish before any taken-page processing or the original enqueue.
+///
+/// # Safety
+/// As [`walk_freed`].
+unsafe fn final_pages(t: &HeapEvents, image: usize, batch: usize, graphics: bool, mut visit: impl FnMut(usize)) {
+    let mut pending = heapfeed::batch_releases().then(heapfeed::ReleasedPages::new);
+    // SAFETY: the enqueue still owns the entire chain.
+    unsafe {
+        walk_freed(t, image, batch, |pool, record, memory, page| {
+            visit(memory);
+            let len = release_len(pool, memory, page);
+            let skip = close_suffix::prefix(pool, record, memory, len, if graphics { batch } else { 0 });
+            let (memory, len) = (memory + skip, len - skip);
+            if len != 0 {
+                if let Some(pending) = &mut pending {
+                    pending.push(memory, len);
+                } else {
+                    heapfeed::written(memory, len, Event::TransientRelease);
+                }
+            }
+        });
+    }
+    if let Some(pending) = &mut pending {
+        pending.flush();
+    }
+}
+
+fn release_len(pool: Option<&Pool>, memory: usize, page: usize) -> usize {
     if memory == 0 {
         seen(OUTSIDE, 1);
-        return;
+        return 0;
     }
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
@@ -484,9 +541,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
-    }
+    top - memory
 }
 
 /// A context's page state as it stands.
@@ -679,7 +734,8 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
-            walk_freed(t, *image, batch, |pool, memory, _| {
+            walk_freed(t, *image, batch, |pool, _, memory, _| {
+                close_suffix::discard(pool, memory);
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
                 }
@@ -1528,6 +1584,14 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     };
     let _ = TABLE.set((events, base));
     let e = &events;
+    let staged = !cfg!(feature = "diagnostics")
+        && std::env::var_os("LARP_STAGED_WRITEBACK").is_some_and(|v| v == "1")
+        && e.writeback.rva == 0x4e4_b670
+        // SAFETY: the build-specific hook table above matched the mapped
+        // retail image. The 30 bytes lie entirely in this function's page.
+        && unsafe { ((base + e.writeback.rva) as *const [u8; 30]).read() } == WRITEBACK_BODY;
+    let _ = STAGED_WRITEBACK.set(staged);
+    tracing::info!(staged, "heap events: handle cache lines on separate staged sources");
     // The enqueues and the discard first, which take what the kicks note
     // and mark; the flip before the write-back, whose marks it takes. Until
     // the feed is told the hooks are in, each placed hook only calls the
@@ -1599,6 +1663,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    // SAFETY: the matched title is mapped and no title thread is running.
+    unsafe { close_suffix::install(blake3_hex, base) };
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

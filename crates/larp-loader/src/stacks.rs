@@ -143,6 +143,35 @@ pub fn dump_stacks() {
     }
 }
 
+/// One stack from a thread of this process, read with the same suspension
+/// and stack-copy rules as the diagnostic dump.
+pub fn sample_thread_stack(id: u32) -> Vec<u64> {
+    // SAFETY: opens an identified thread and checks the process before
+    // reading its TEB with the process-local unwinder.
+    unsafe {
+        use windows_sys::Win32::System::Threading::GetProcessIdOfThread;
+
+        if id == GetCurrentThreadId() {
+            return Vec::new();
+        }
+        let thread = OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+            0,
+            id,
+        );
+        if thread.is_null() {
+            return Vec::new();
+        }
+        let frames = if GetProcessIdOfThread(thread) == GetCurrentProcessId() {
+            frames_of(thread).0
+        } else {
+            Vec::new()
+        };
+        CloseHandle(thread);
+        frames
+    }
+}
+
 /// The thread's frames and its current and base scheduling priority (0-31).
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);

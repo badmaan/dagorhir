@@ -419,7 +419,7 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
+    match crate::modules::xgamesave::restart(&mut cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();

@@ -320,3 +320,30 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+#[test]
+fn repeated_reads_keep_first_use_order_and_inactive_lanes() {
+    for wave64 in [false, true] {
+        for dst in [0, 1] {
+            // v_add_f32 v<dst>, v0, v0
+            let machine = Instruction {
+                offset: 0,
+                encoding: gfx10::Encoding::Vop2,
+                opcode: 3,
+                words: [0x0600_0100 | u32::from(dst) << 17].into_iter().collect(),
+            };
+            let inst = inst_of(machine, wave64, 8).unwrap().unwrap();
+            let mut expected = vec![(Reg::V(0), NONE), (Reg::S(EXEC), NONE)];
+            if wave64 {
+                expected.push((Reg::S(EXEC + 1), NONE));
+            }
+            let args = effects(&inst.machine, &inst.fields, inst.name(), 1 + u8::from(wave64), 8, false);
+            assert_eq!(args.unwrap().unwrap().0, expected);
+            if dst != 0 {
+                expected.push((Reg::V(dst), NONE));
+            }
+            assert_eq!(inst.reads, expected);
+            assert_eq!(inst.writes, vec![(Reg::V(dst), NONE)]);
+        }
+    }
+}

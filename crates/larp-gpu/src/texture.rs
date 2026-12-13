@@ -400,6 +400,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// One subresource to detile into upload memory: the title's level and
 /// array slice, and where its rows go (the footprint's offset is from
 /// `data`) with their count.
+#[derive(Clone, Copy)]
 pub(crate) struct Part {
     pub(crate) mip: u32,
     pub(crate) slice: u32,
@@ -411,15 +412,53 @@ pub(crate) struct Part {
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
-pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+pub(crate) fn detile_into(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    data: *mut u8,
+    parts: impl IntoIterator<Item = Part>,
+) -> bool {
+    detile_parts(layout, data, parts, |p, linear, pitch, depth_pitch| {
+        layout.detile(tiled, p.mip, p.slice, linear, pitch, depth_pitch)
+    })
+}
+
+pub(crate) fn detile_thin_mips_into<'a>(
+    layout: &larp_formats::texture::Layout,
+    data: *mut u8,
+    parts: impl IntoIterator<Item = Part>,
+    source: impl Fn(Part) -> &'a [u8],
+) -> bool {
+    detile_parts(layout, data, parts, |p, linear, pitch, depth_pitch| {
+        layout.detile_thin_mip(source(p), p.mip, linear, pitch, depth_pitch)
+    })
+}
+
+fn detile_parts(
+    layout: &larp_formats::texture::Layout,
+    data: *mut u8,
+    parts: impl IntoIterator<Item = Part>,
+    detile: impl Fn(Part, &mut [u8], usize, usize) -> Result<(), larp_formats::texture::Error>,
+) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        let Some(mip) = layout.mips.get(p.mip as usize) else { return false };
+        let row_bytes = mip.width as usize * layout.desc.element_bytes as usize;
+        if mip.height == 0 || mip.depth == 0 || mip.height > p.rows || mip.depth > f.Depth || row_bytes > pitch {
+            return false;
+        }
+        let Some(depth_pitch) = pitch.checked_mul(p.rows as usize) else { return false };
+        // D3D12's total footprint ends at the last row's data. Include its
+        // bytes, with padding only between rows and depth slices.
+        let Some(len) = depth_pitch.checked_mul(mip.depth as usize - 1)
+            .and_then(|bytes| bytes.checked_add(pitch * (mip.height as usize - 1)))
+            .and_then(|bytes| bytes.checked_add(row_bytes)) else { return false };
+        // SAFETY: the caller's upload memory covers the rows and all gaps
+        // within each footprint. The last row needs no trailing padding.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        if let Err(e) = detile(p, linear, pitch, depth_pitch) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }

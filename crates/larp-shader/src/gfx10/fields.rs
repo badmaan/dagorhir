@@ -4,6 +4,8 @@
 //! in dwords, which depends on the opcode (read from its name) and, for lane
 //! masks (VCC, EXEC, compare results), on the wave size.
 
+use arrayvec::ArrayVec;
+
 use super::{Encoding, Instruction};
 
 /// A source or destination of an instruction.
@@ -54,7 +56,7 @@ pub enum Fields {
     /// SOP1, SOP2, SOPC, SOPK; `imm` is SOPK's 16-bit immediate.
     Sop {
         dst: Option<Operand>,
-        src: Vec<Operand>,
+        src: ArrayVec<Operand, 2>,
         imm: Option<u16>,
     },
     /// The 16-bit immediate: branch offset in dwords, wait counts, message...
@@ -80,7 +82,7 @@ pub enum Fields {
     Ds {
         dst: Option<Operand>,
         addr: Option<Operand>,
-        data: Vec<Operand>,
+        data: ArrayVec<Operand, 2>,
         offset0: u8,
         offset1: u8,
         gds: bool,
@@ -145,7 +147,9 @@ pub struct Valu {
     pub carry: Option<Operand>,
     /// In operand order, including the implicit VCC of VOP2 `v_cndmask_b32`
     /// and carry-in, and the literal of `v_madmk`/`v_madak` forms.
-    pub src: Vec<Operand>,
+    /// VOP3/P encode at most three sources. VOP2's third operand is
+    /// either a literal or an implicit carry input, never both.
+    pub src: ArrayVec<Operand, 3>,
     /// Bit i applies to `src[i]`. For VOP3P, `neg` is the low half's.
     pub neg: u8,
     pub abs: u8,
@@ -200,12 +204,12 @@ impl Instruction {
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, dst);
                 let ssrc = |shift: u32, dwords| source(w0 >> shift & 0xFF, dwords, w1);
                 let (dst, src) = match self.encoding {
-                    Encoding::Sop2 => (Some(sdst), vec![ssrc(0, src0), ssrc(8, src1)]),
-                    Encoding::Sopc => (None, vec![ssrc(0, src0), ssrc(8, src1)]),
+                    Encoding::Sop2 => (Some(sdst), ArrayVec::from([ssrc(0, src0), ssrc(8, src1)])),
+                    Encoding::Sopc => (None, ArrayVec::from([ssrc(0, src0), ssrc(8, src1)])),
                     _ => match name {
-                        "s_getpc_b64" => (Some(sdst), vec![]),
-                        "s_setpc_b64" | "s_rfe_b64" => (None, vec![ssrc(0, src0)]),
-                        _ => (Some(sdst), vec![ssrc(0, src0)]),
+                        "s_getpc_b64" => (Some(sdst), ArrayVec::new()),
+                        "s_setpc_b64" | "s_rfe_b64" => (None, [ssrc(0, src0)].into_iter().collect()),
+                        _ => (Some(sdst), [ssrc(0, src0)].into_iter().collect()),
                     },
                 };
                 Fields::Sop {
@@ -217,15 +221,15 @@ impl Instruction {
             Encoding::Sopk => {
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, 1 + u8::from(name == "s_call_b64"));
                 let (dst, src) = match name {
-                    "s_setreg_imm32_b32" => (None, vec![Operand::Literal(w1)]),
-                    "s_version" => (None, vec![]),
+                    "s_setreg_imm32_b32" => (None, [Operand::Literal(w1)].into_iter().collect()),
+                    "s_version" => (None, ArrayVec::new()),
                     n if n.starts_with("s_cmpk_")
                         || n.starts_with("s_waitcnt_")
                         || n == "s_setreg_b32" =>
                     {
-                        (None, vec![sdst])
+                        (None, [sdst].into_iter().collect())
                     }
-                    _ => (Some(sdst), vec![]),
+                    _ => (Some(sdst), ArrayVec::new()),
                 };
                 Fields::Sop {
                     dst,
@@ -511,26 +515,24 @@ impl Instruction {
                             VCC
                         };
                         v.dst = v.dst.or(Some(scalar(mask, lanes)));
-                        v.src = vec![op0, op1];
+                        v.src = [op0, op1].into_iter().collect();
                     }
                     Encoding::Vop1 => {
                         v.dst = Some(valu_dst(name, w0 >> 17 & 0xFF, dst_n));
-                        v.src = vec![op0];
+                        v.src = [op0].into_iter().collect();
                     }
                     _ => {
                         v.dst = Some(vector(w0 >> 17 & 0xFF, dst_n));
                         v.src = match name {
                             n if n.ends_with("mk_f32") || n.ends_with("mk_f16") => {
-                                vec![op0, Operand::Literal(ext), op1]
+                                ArrayVec::from([op0, Operand::Literal(ext), op1])
                             }
                             n if n.ends_with("ak_f32") || n.ends_with("ak_f16") => {
-                                vec![op0, op1, Operand::Literal(ext)]
+                                ArrayVec::from([op0, op1, Operand::Literal(ext)])
                             }
-                            _ => vec![op0, op1],
+                            _ if carry_in => ArrayVec::from([op0, op1, scalar(VCC, lanes)]),
+                            _ => [op0, op1].into_iter().collect(),
                         };
-                        if carry_in {
-                            v.src.push(scalar(VCC, lanes));
-                        }
                         if name.ends_with("_co_ci_u32") {
                             v.carry = Some(scalar(VCC, lanes));
                         }

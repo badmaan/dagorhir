@@ -56,6 +56,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event that paces the title before it presents.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -208,7 +210,11 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         if frame_wait_highres_opt_enabled() {
-            sleep_high_res(wait);
+            if kind == FLIP {
+                sleep_until_flip(wait);
+            } else {
+                sleep_high_res(wait);
+            }
         } else {
             std::thread::sleep(wait);
         }
@@ -225,6 +231,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::slotfree::frame_begun();
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
@@ -334,5 +341,25 @@ pub(crate) fn sleep_high_res(duration: Duration) {
     let waited = FRAME_TIMER.with(|timer| timer.as_ref().is_some_and(|t| t.wait(duration)));
     if !waited {
         std::thread::sleep(duration);
+    }
+}
+
+
+/// A flip can arrive late if the timer's thread is scheduled after expiry.
+/// Optionally wake before its deadline and spin only for the time left.
+fn sleep_until_flip(wait: Duration) {
+    static SPIN: OnceLock<Duration> = OnceLock::new();
+    let spin = *SPIN.get_or_init(|| {
+        let micros = std::env::var("LARP_FLIP_SPIN_US").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(0);
+        Duration::from_micros(micros)
+    });
+    if spin.is_zero() || wait.is_zero() {
+        sleep_high_res(wait);
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    sleep_high_res(wait.saturating_sub(spin));
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
     }
 }

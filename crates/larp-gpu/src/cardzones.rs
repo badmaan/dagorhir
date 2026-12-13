@@ -93,7 +93,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
-    ID3D12Resource,
+    ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
@@ -109,10 +109,23 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Whether lists take timestamps at all in this run. CPU-only Tracy captures
+/// can disable the extra work submitted to the GPU.
 #[inline(always)]
 pub(crate) fn on() -> bool {
-    larp_tracy::ON || times()
+    static TRACY: OnceLock<bool> = OnceLock::new();
+    (larp_tracy::ON && *TRACY.get_or_init(|| {
+        std::env::var_os("LARP_TRACY_CARD_ZONES").is_none_or(|value| value != "0")
+    })) || times()
+}
+
+/// Keep phase boundaries and uploads while avoiding a timestamp per
+/// pipeline change. The raw ticks below need LARP_CARD_TIMES for send
+/// clocks, but coarse markers are also available in a Tracy-only trace.
+#[inline]
+fn phase_times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CARD_PHASES").is_some_and(|v| v == "1"))
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -124,7 +137,7 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if phase_times() { 31 } else if times() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -156,6 +169,106 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// Select long lists for parallel command recording. The
+/// reset index is local to one phase invocation. The last list can outlive
+/// the phase, so each list stores the decision until its next reset.
+pub fn lighting_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LIGHTING_LISTS").is_none_or(|v| v == "1"))
+}
+
+thread_local! {
+    static RECORDING_NEXT: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+}
+
+pub fn with_recording_phase<R>(id: u32, work: impl FnOnce() -> R) -> R {
+    if !lighting_lists() {
+        return work();
+    }
+    struct Restore(Option<(u32, u32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECORDING_NEXT.set(self.0);
+        }
+    }
+    let _restore = Restore(RECORDING_NEXT.replace(Some((id, 0))));
+    work()
+}
+
+/// Dedicated queues only for measured long lists. Adjacent scene lists
+/// alternate lanes so that a slow driver bind cannot block both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Recorder {
+    #[default]
+    Shared,
+    Surf,
+    SceneEven,
+    SceneOdd,
+    Depth,
+    Phase67,
+    Phase69,
+}
+
+/// The outer option selects the list. A nonzero chunk lets a long list
+/// begin replay before close. All unselected resets stay immediate.
+pub(crate) fn recording_reset() -> Option<(Option<&'static str>, usize, Recorder)> {
+    if !lighting_lists() {
+        return None;
+    }
+    let (id, n) = RECORDING_NEXT.get()?;
+    RECORDING_NEXT.set(n.checked_add(1).map(|next| (id, next)));
+    if id == 1 && matches!(n, 5..=10 | 15) {
+        return Some((SCOPE.get(), 0, Recorder::Shared));
+    }
+    if cfg!(feature = "diagnostics") {
+        return None;
+    }
+    // Eight or nine resets in the water phase. The last reset can
+    // survive the phase. In both shapes 2 and 4..=6 close inside it.
+    if id == 11 && matches!(n, 2 | 4..=6) {
+        // A late driver bind on the third reset can cost more than the
+        // other lists combined. It closes inside both shapes of phase 11.
+        // Keep subsequent lists off this queue, even if scene replay is on.
+        static SURF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if n == 2 && *SURF.get_or_init(|| std::env::var_os("LARP_WATER_ISOLATE").is_none_or(|v| v == "1")) {
+            return Some((SCOPE.get(), 128, Recorder::Surf));
+        }
+        static SCENE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SCENE.get_or_init(|| std::env::var_os("LARP_SCENE_LISTS").is_some_and(|v| v == "1")) {
+            let lane = if n == 5 { Recorder::SceneOdd } else { Recorder::SceneEven };
+            return Some((SCOPE.get(), 64, lane));
+        }
+    }
+    if n != 0 || !matches!(id, 11 | 64 | 65 | 67 | 69) {
+        return None;
+    }
+    // The depth and G-buffer prepass feeds the shared queue faster
+    // than it can replay alongside lighting. Only its first reset spans
+    // this long list. The private worker takes over close as well.
+    static DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if id == 65 && *DEPTH.get_or_init(|| std::env::var_os("LARP_DEPTH_RECORDER").is_some_and(|v| v == "1")) {
+        return Some((SCOPE.get(), 64, Recorder::Depth));
+    }
+    static PRIVATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if id == 67 && *PRIVATE.get_or_init(|| std::env::var_os("LARP_PHASE67_STREAM").is_none_or(|v| v == "1")) {
+        return Some((SCOPE.get(), 64, Recorder::Phase67));
+    }
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if id == 69 && *BATCH.get_or_init(|| std::env::var_os("LARP_PHASE69_STREAM").is_some_and(|v| v == "1")) {
+        return Some((SCOPE.get(), 64, Recorder::Phase69));
+    }
+    static PHASES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let phases = PHASES.get_or_init(|| std::env::var("LARP_STREAM_PHASES").unwrap_or_default()
+        .split(',').filter_map(|id| id.trim().parse().ok()).collect());
+    if !phases.contains(&id) {
+        return None;
+    }
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let chunk = *CHUNK.get_or_init(|| std::env::var("LARP_STREAM_CHUNK").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(192).clamp(32, 4096));
+    Some((SCOPE.get(), chunk, Recorder::Shared))
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -169,6 +282,37 @@ struct Stamps {
     count: u32,
 }
 
+// SAFETY: the pointer is into the mapped buffer owned by the same value.
+unsafe impl Send for Stamps {}
+
+static TITLE_SPARE: Mutex<Vec<Stamps>> = Mutex::new(Vec::new());
+static TITLE_MISSED: AtomicU64 = AtomicU64::new(0);
+static LAYER_MISSED: AtomicU64 = AtomicU64::new(0);
+
+fn reserve_stamps() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_CARD_STAMP_RESERVE").is_some_and(|value| value == "1"))
+}
+
+/// Prepare diagnostic resources during device initialization. Recorders
+/// can then take a spare or skip timing without entering the driver to
+/// allocate a heap or buffer. Layer resources use their existing recycling.
+pub(crate) fn init_reserve(device: &ID3D12Device) {
+    if !on() || !reserve_stamps() {
+        return;
+    }
+    let title_count = std::env::var("LARP_CARD_STAMP_TITLE_SETS").ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| (128..=1024).contains(&count))
+        .unwrap_or(128);
+    let count = limit() as u32 + 2;
+    let titles: Vec<_> = (0..title_count).map_while(|_| stamps(device, count)).collect();
+    let layers: Vec<_> = (0..32).map_while(|_| stamps(device, 3).map(Layer::with_stamps)).collect();
+    tracing::info!(title_lists = titles.len(), layer_lists = layers.len(), "card timing: startup stamp reserve");
+    *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = titles;
+    *SPARE.lock().unwrap_or_else(|e| e.into_inner()) = layers;
+}
+
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
@@ -178,6 +322,7 @@ struct Mark {
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
+    reserve_exhausted: bool,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -190,9 +335,6 @@ struct Marks {
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
 }
-
-// SAFETY: the pointer is into a mapped buffer the struct owns.
-unsafe impl Send for Marks {}
 
 /// A host list's marks.
 #[derive(Default)]
@@ -214,16 +356,33 @@ impl OnList {
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
+        if reserve_stamps() && let Some(stamps) = m.stamps.take_if(|stamps| stamps.count > 3) {
+            // The previous recording has completed or was never sent.
+            // A closed idle list no longer needs to hold a set.
+            TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(stamps);
+        }
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.reserve_exhausted) = (false, 0, false, false);
+    }
+}
+
+impl Drop for OnList {
+    fn drop(&mut self) {
+        if reserve_stamps()
+            && let Some(stamps) = self.marks.get_mut().unwrap_or_else(|e| e.into_inner()).stamps.take()
+            && stamps.count > 3
+        {
+            // A submitted title list is held by its flight until execution
+            // and readback finish. A dropped recording cannot be sent later.
+            TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(stamps);
+        }
     }
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
-fn stamps(count: u32) -> Option<Stamps> {
-    let device = &crate::host::host()?.device;
+fn stamps(device: &ID3D12Device, count: u32) -> Option<Stamps> {
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
@@ -240,16 +399,25 @@ fn stamps(count: u32) -> Option<Stamps> {
     let mut at = std::ptr::null_mut();
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
-        device
-            .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
-                &mut heap,
-            )
-            .ok()?;
-        device
-            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
-            .ok()?;
-        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        {
+            let _zone = larp_tracy::zone!("card timing: create timestamp query heap");
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
+                    &mut heap,
+                )
+                .ok()?;
+        }
+        {
+            let _zone = larp_tracy::zone!("card timing: create timestamp readback buffer");
+            device
+                .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+                .ok()?;
+        }
+        {
+            let _zone = larp_tracy::zone!("card timing: map timestamp readback buffer");
+            back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        }
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
@@ -264,6 +432,13 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
         return;
     }
     let scope = SCOPE.get();
+    if phase_times() {
+        let key = scope.map_or(1, |s| (s.as_ptr() as u64).rotate_left(32) | 1);
+        if list.zones.key.load(Ordering::Relaxed) != key {
+            marked(&list.list, &list.zones, key, scope, Cow::Borrowed("title list"));
+        }
+        return;
+    }
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
@@ -285,11 +460,21 @@ fn marked(
     name: Cow<'static, str>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
-    let mut m = zones.marks();
+    let mut m = crate::lock_zoned!(zones.marks, "lock wait: card timing marks");
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            if reserve_stamps() {
+                if !m.reserve_exhausted {
+                    m.stamps = TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                    if m.stamps.is_none() {
+                        m.reserve_exhausted = true;
+                        TITLE_MISSED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else if let Some(host) = crate::host::host() {
+                m.stamps = stamps(&host.device, limit() as u32 + 2);
+            }
             m.on = m.stamps.is_some();
         }
     }
@@ -302,6 +487,7 @@ fn marked(
     }
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
+        let _zone = (at == 0).then(|| larp_tracy::zone!("card timing: record first EndQuery"));
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
@@ -330,7 +516,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = times() && probe_readbacks() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -349,6 +535,13 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
 /// this many measures it, on lists as they come.
 const PROBE_EVERY: u64 = 8;
 
+/// Whether to measure the cost of resolving queries with a second resolve.
+/// Turning it off leaves the timestamps and their primary resolve enabled.
+fn probe_readbacks() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_CARD_PROBE_READBACK").is_none_or(|value| value != "0"))
+}
+
 /// The closes since the start, for [`PROBE_EVERY`].
 static PROBES: AtomicU64 = AtomicU64::new(0);
 
@@ -363,16 +556,24 @@ pub(crate) struct Layer {
     list: usize,
     zones: OnList,
     queue: usize,
-    /// Sent to the graphics queue at once, ahead of its submission's
+    /// Sent to the graphics queue as an upload ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
     at: Option<usize>,
-    /// Sent ahead: how it was sent, a submission of its own. Among the
+    /// Sent ahead: its upload batch from [`uploads_sending`]. Among the
     /// submission's lists, it is sent as they are.
     sent: Sending,
+}
+
+impl Layer {
+    fn with_stamps(stamps: Stamps) -> Self {
+        let zones = OnList::default();
+        zones.marks().stamps = Some(stamps);
+        Self { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+    }
 }
 
 thread_local! {
@@ -398,14 +599,16 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let mut layer = match spare {
         Some(layer) => layer,
+        None if reserve_stamps() => {
+            LAYER_MISSED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         None => {
             // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            let Some(stamps) = crate::host::host().and_then(|host| stamps(&host.device, 3)) else {
                 return;
             };
-            let zones = OnList::default();
-            zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer::with_stamps(stamps)
         }
     };
     layer.zones.reset();
@@ -425,12 +628,22 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
-                && times()
-                && let Some(host) = crate::host::host()
-            {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+        }
+    });
+}
+
+/// The complete pending upload batch is going to ExecuteCommandLists. A
+/// prefix takes just the lists prepared so far. The next call leaves that
+/// prefix alone, even when more layers are added to the same title flight.
+pub(crate) fn uploads_sending(host: &crate::host::Host) {
+    if !times() {
+        return;
+    }
+    let sent = Sending::now(host, crate::queues::GRAPHICS);
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut() {
+            if layer.ahead && layer.sent.submission == 0 {
+                layer.sent = sent;
             }
         }
     });
@@ -447,6 +660,18 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
 static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+
+const WAIT_REASONS: usize = 6;
+static OTHER_WAIT_REASONS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+
+/// Which ordering requirements put cross-queue waits before the next send.
+pub(crate) fn behind_other(queue: usize, wait: u8, why: usize) {
+    if times() {
+        debug_assert!(why < WAIT_REASONS);
+        OTHER_WAIT_REASONS[queue].fetch_or(1 << why, Ordering::Relaxed);
+        WAITS[queue].fetch_or(wait, Ordering::Relaxed);
+    }
+}
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
@@ -477,6 +702,7 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    other_reasons: u8,
 }
 
 impl Sending {
@@ -487,6 +713,7 @@ impl Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            other_reasons: OTHER_WAIT_REASONS[queue].swap(0, Ordering::Relaxed),
         }
     }
 }
@@ -494,7 +721,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, other_reasons: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -510,6 +737,7 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
         // A wait put between a submission's sends holds lists inside it,
         // not the next submission.
         WAITS[queue].store(0, Ordering::Relaxed);
+        OTHER_WAIT_REASONS[queue].store(0, Ordering::Relaxed);
     }
 }
 
@@ -591,6 +819,9 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
     let row = ROWS[queue]
         .get_or_init(|| {
             let made = host.queue_clock(queue).and_then(|(now, hz)| {
+                if phase_times() {
+                    tracing::info!(queue, hz, "phase timing device clock");
+                }
                 let name = ["card: graphics queue", "card: compute queue"][queue];
                 larp_tracy::CardRow::new(name, now as i64, (1e9 / hz.max(1) as f64) as f32)
             });
@@ -630,6 +861,15 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
+        if phase_times() && larp_tracy::connected() {
+            // Each row arrives after the fence. Use device ticks, not the
+            // lander's CPU time. clock is the first send of the submission,
+            // not the time of every ExecuteCommandLists in a split send.
+            let first = &m.marks[0];
+            let _zone = larp_tracy::zone!("card: list ticks", "{} {} {} {} {} {} {} {}",
+                queue, sent.submission, sent.clock, sent.behind, sent.other_reasons,
+                t[0], t[m.closed - 1], first.scope.unwrap_or(first.name.as_ref()));
+        }
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -739,6 +979,9 @@ struct Gaps {
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
     sent_behind: [Sum; 8],
+    /// Disjoint groups of explicit cross-queue reasons. The last group holds
+    /// sends with multiple reasons, rather than charging them more than once.
+    other_reasons: [Sum; WAIT_REASONS + 1],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
@@ -795,6 +1038,15 @@ fn between(queue: usize, late: u64) -> Gaps {
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
+                let reasons = s.sent.other_reasons;
+                if reasons != 0 {
+                    let index = if reasons.is_power_of_two() {
+                        reasons.trailing_zeros() as usize
+                    } else {
+                        WAIT_REASONS
+                    };
+                    gaps.other_reasons[index].add(s.start - cut);
+                }
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
@@ -828,6 +1080,11 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
+    let title_missed = TITLE_MISSED.swap(0, Ordering::Relaxed);
+    let layer_missed = LAYER_MISSED.swap(0, Ordering::Relaxed);
+    if title_missed != 0 || layer_missed != 0 {
+        tracing::warn!(title_missed, layer_missed, "card timing: stamp reserve exhausted");
+    }
     if !times() {
         return;
     }
@@ -839,6 +1096,9 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut order_times = Vec::new();
+    // Per queue: the card's time by the kind of work (draws, dispatches, the layer's own).
+    let mut kinds: [std::collections::BTreeMap<&str, f64>; 2] = Default::default();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -852,6 +1112,18 @@ pub(crate) fn report() {
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            let kind = if name.starts_with("compute ") || name == "dispatches" {
+                "compute"
+            } else if name.starts_with("draws: mesh") {
+                "mesh draws"
+            } else if name.starts_with("draws") {
+                "other draws"
+            } else if name.starts_with("layer: ") {
+                "the layer's work"
+            } else {
+                "the rest"
+            };
+            *kinds[queue].entry(kind).or_default() += ms(s.ticks) / frames;
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -889,6 +1161,15 @@ pub(crate) fn report() {
             }
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
+        let order_names = [
+            "title waits", "shared resources", "runtime sends", "untracked bindless accesses",
+            "setup lists", "relay fetch", "multiple reasons",
+        ];
+        for (reason, time) in order_names.into_iter().zip(gaps.other_reasons) {
+            if time.stretches != 0 {
+                order_times.push(format!("{reason}{tag} {:.3} ms", ms(time.ticks) / frames));
+            }
+        }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
@@ -922,9 +1203,27 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let by_kind: Vec<String> = kinds
+        .iter()
+        .zip(["graphics", "compute"])
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, queue)| {
+            let parts: Vec<String> = k.iter().map(|(kind, ms)| format!("{kind} {ms:.2}")).collect();
+            format!("{queue} queue: {}", parts.join(", "))
+        })
+        .collect();
+    if !by_kind.is_empty() {
+        tracing::info!(
+            "the card's time by the kind of work (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: {}",
+            by_kind.join("; ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    if !order_times.is_empty() {
+        tracing::info!("the time submissions stood after an explicit cross-queue dependency (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: {}", order_times.join("; "));
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

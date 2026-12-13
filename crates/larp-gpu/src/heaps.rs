@@ -132,7 +132,7 @@ fn kind_from_index(idx: usize) -> Option<Kind> {
     }
 }
 
-fn gpu_upload_supported(device: &ID3D12Device) -> bool {
+pub(crate) fn gpu_upload_supported(device: &ID3D12Device) -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
@@ -590,7 +590,7 @@ pub(crate) fn prewarm_headroom_ok_with_thrash(
 }
 
 #[inline]
-fn prewarm_headroom_now(kind: Kind) -> bool {
+pub(crate) fn prewarm_headroom_now(kind: Kind) -> bool {
     let (avail_phys, commit_pressured) = host_mem_telemetry();
     prewarm_headroom_ok_with_thrash(
         kind,
@@ -788,10 +788,124 @@ fn prewarm_signal(device: &ID3D12Device) -> Option<&'static PrewarmSignal> {
         .as_ref()
 }
 
+/// Keep the startup reserve but allow a run to skip background replenishment.
+/// Demand allocations still use the warmed heaps and the existing fallbacks.
+#[inline]
+fn prewarm_refill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_HEAP_PREWARM_REFILL").is_none_or(|v| v != "0");
+        tracing::info!(enabled, "buffer heap: background reserve refill");
+        enabled
+    })
+}
+
+#[inline]
+fn upload_prewarm_refill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_HEAP_PREWARM_UPLOAD_REFILL").is_some_and(|v| v != "0");
+        tracing::info!(enabled, "buffer heap: upload reserve refill");
+        enabled
+    })
+}
+
+/// Reuse startup and emptied heaps for staging even when the driver is
+/// too busy for speculative Shared or ReadBack heap creation.
+fn reserve_host_staging_before_play() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_HEAP_HOST_STAGING_START_ONLY").is_some_and(|v| v == "1"))
+}
+
+fn host_staging(kind: Kind) -> bool {
+    matches!(kind, Kind::Shared | Kind::ReadBack)
+}
+
+/// A successful suballocation need not replenish the upload heap reserve
+/// while another heap is ready or the active pool can absorb an arena.
+fn upload_refill_on_growth() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_HEAP_UPLOAD_REFILL_ON_GROWTH").is_some_and(|v| v == "1");
+        tracing::info!(enabled, "buffer heap: upload refill on pool growth or exhaustion");
+        enabled
+    })
+}
+
+fn should_nudge_upload_from_pool(pool: &mut Pool, last_len: u64, ready_heaps: usize) -> bool {
+    // Keep a typical 32 MiB streamed upload arena in view even when the
+    // request that just succeeded was a small slice of the same pool.
+    let needed = last_len.max(32 << 20);
+    ready_heaps == 0 && !pool.heaps.iter_mut().flatten().any(|heap| heap.space.find_piece(needed).is_some())
+}
+
+/// Adaptive pacing for speculative upload heap creation. When a creation
+/// stalls, keep using any ready heaps and give the graphics driver time
+/// to catch up before the worker attempts another.
+fn upload_refill_backoff() -> Option<&'static AtomicU64> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    (*ENABLED.get_or_init(|| {
+        std::env::var_os("LARP_HEAP_UPLOAD_REFILL_BACKOFF").is_some_and(|value| value == "1")
+    })).then_some(&UNTIL)
+}
+
+fn upload_refill_delay_ms(duration: std::time::Duration) -> Option<u64> {
+    let elapsed = duration.as_millis();
+    (elapsed >= 8).then(|| (elapsed * 4).clamp(64, 400) as u64)
+}
+
+static COMMITTED_CREATES: AtomicUsize = AtomicUsize::new(0);
+static COMMITTED_CREATE_BACKOFF_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn upload_refill_yields_to_commits() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("LARP_HEAP_UPLOAD_REFILL_YIELD_TO_COMMITS").is_some_and(|value| value == "1")
+    })
+}
+
+fn upload_refill_blocked_by_commit() -> bool {
+    upload_refill_yields_to_commits()
+        && (COMMITTED_CREATES.load(Ordering::Acquire) != 0
+            || crate::host::now_ms() < COMMITTED_CREATE_BACKOFF_UNTIL.load(Ordering::Relaxed))
+}
+
+pub(crate) struct CommittedCreate(std::time::Instant);
+
+/// Prioritize synchronous title allocations over speculative upload reserves.
+/// Demand creation and the startup fill never wait on this accounting.
+pub(crate) fn committed_create() -> Option<CommittedCreate> {
+    if !upload_refill_yields_to_commits() {
+        return None;
+    }
+    COMMITTED_CREATES.fetch_add(1, Ordering::AcqRel);
+    Some(CommittedCreate(std::time::Instant::now()))
+}
+
+impl Drop for CommittedCreate {
+    fn drop(&mut self) {
+        if let Some(delay) = upload_refill_delay_ms(self.0.elapsed()) {
+            let _zone = larp_tracy::zone!("buffer heap prewarm: back off after committed create", "delay_ms={delay}");
+            COMMITTED_CREATE_BACKOFF_UNTIL.fetch_max(crate::host::now_ms().saturating_add(delay), Ordering::Release);
+        }
+        COMMITTED_CREATES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[inline]
 fn nudge_prewarm(device: &ID3D12Device, kind: Kind) {
     let target = effective_prewarm_target_now(kind);
-    if target == 0 || PREWARM_COUNT[kind as usize].load(Ordering::Relaxed) >= target {
+    if target == 0
+        || PREWARM_COUNT[kind as usize].load(Ordering::Relaxed) >= target
+        || !prewarm_refill_enabled()
+        || (host_staging(kind) && reserve_host_staging_before_play())
+        || (kind == Kind::Upload && !upload_prewarm_refill_enabled())
+        || (kind == Kind::Upload && upload_refill_blocked_by_commit())
+        || (kind == Kind::Upload && upload_refill_backoff().is_some_and(|until| {
+            crate::host::now_ms() < until.load(Ordering::Relaxed)
+        }))
+    {
         return;
     }
     nudge_prewarm_slow(device, kind);
@@ -842,17 +956,33 @@ fn drain_prewarm_kind(kind: Kind) {
 
 #[inline]
 fn nudge_zeroed_prewarm(device: &ID3D12Device) {
-    if !alloc_prewarm_opt_enabled() || !uav_pool_opt_enabled() {
+    if !alloc_prewarm_opt_enabled() || !uav_pool_opt_enabled() || !zeroed_prewarm_refill_enabled() {
         return;
     }
     let target = zeroed_card_prewarm_target();
-    if target == 0 || ZEROED_PREWARM_COUNT.load(Ordering::Relaxed) >= target {
+    if target == 0 || ZEROED_PREWARM_COUNT.load(Ordering::Relaxed) >= target || !prewarm_refill_enabled() {
         return;
     }
-    if !prewarm_headroom_now(Kind::Card) {
-        return;
+    static WORKER_HEADROOM: OnceLock<bool> = OnceLock::new();
+    let worker_checks_headroom = *WORKER_HEADROOM.get_or_init(|| {
+        std::env::var_os("LARP_ZEROED_PREWARM_WORKER_HEADROOM").is_some_and(|v| v == "1")
+    });
+    if !worker_checks_headroom {
+        let _zone = larp_tracy::zone!("buffer heap: check zeroed reserve headroom on caller");
+        if !prewarm_headroom_now(Kind::Card) {
+            return;
+        }
     }
     nudge_zeroed_prewarm_slow(device);
+}
+
+fn zeroed_prewarm_refill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_HEAP_PREWARM_ZEROED_REFILL").is_none_or(|value| value != "0");
+        tracing::info!(enabled, "buffer heap: zeroed reserve refill");
+        enabled
+    })
 }
 
 #[cold]
@@ -937,6 +1067,7 @@ pub(crate) fn init_prewarm(device: &ID3D12Device, adapter_vram_bytes: u64) {
     if v2_opt {
         for idx in 0..KINDS {
             if let Some(kind) = kind_from_index(idx)
+                && !(host_staging(kind) && reserve_host_staging_before_play())
                 && prewarm_target_count_with_thrash(kind, adapter_vram_bytes, true, thrash_opt) > 0
             {
                 bits |= 1u8 << idx;
@@ -951,6 +1082,153 @@ pub(crate) fn init_prewarm(device: &ID3D12Device, adapter_vram_bytes: u64) {
         if (*mask & bits) != bits {
             *mask |= bits;
             sig.cvar.notify_one();
+        }
+    }
+}
+
+/// Extra 128 MiB upload heaps for the pipeline warmup hold, bounded by
+/// both the explicit target and available RAM. The normal pressure path
+/// continues to trim this reserve and demand may use it immediately.
+fn upload_reserve_after_pipelines(default: usize) -> usize {
+    let requested = std::env::var("LARP_HEAP_UPLOAD_START_RESERVE")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    let (available, commit_pressured) = host_mem_telemetry();
+    upload_start_target(default, requested, available, commit_pressured)
+}
+
+fn upload_start_target(default: usize, requested: usize, available: Option<u64>, commit_pressured: bool) -> usize {
+    if default == 0 || commit_pressured {
+        return default;
+    }
+    let budget = available
+        .map(|bytes| bytes.saturating_sub(PREWARM_PC_RAM_MIN_HEADROOM) / HEAP)
+        .unwrap_or(0);
+    // At most 2 GiB for this one-time reserve, under the same pressure gate.
+    default.max(requested.min(budget.min(16) as usize))
+}
+
+/// Replenish the upload reserve while the title is still held at the end
+/// of pipeline warmup. Startup allocation may have skipped it under pressure.
+pub(crate) fn prewarm_upload_after_pipelines() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !std::env::var_os("LARP_HEAP_PREWARM_UPLOAD_AFTER_PIPELINES").is_none_or(|value| value == "1")
+        || upload_prewarm_refill_enabled()
+        || !alloc_prewarm_opt_enabled()
+    {
+        return;
+    }
+    let Some(host) = crate::host::initialized(crate::host::host_cell()) else {
+        return;
+    };
+    ONCE.call_once(|| {
+        let kind = Kind::Upload;
+        let idx = kind as usize;
+        let target = upload_reserve_after_pipelines(effective_prewarm_target_now(kind));
+        let before = PREWARM_COUNT[idx].load(Ordering::Acquire);
+        fill_prewarm_kind(&host.device, kind, target, false);
+        let after = PREWARM_COUNT[idx].load(Ordering::Acquire);
+        tracing::info!(before, after, target, "buffer heap: upload reserve after pipeline warmup");
+    });
+}
+
+pub(crate) fn prewarm_host_staging_after_pipelines() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !reserve_host_staging_before_play() || !alloc_prewarm_opt_enabled() {
+        return;
+    }
+    let Some(host) = crate::host::initialized(crate::host::host_cell()) else { return };
+    ONCE.call_once(|| {
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            let idx = kind as usize;
+            let target = effective_prewarm_target_now(kind);
+            let before = PREWARM_COUNT[idx].load(Ordering::Acquire);
+            fill_prewarm_kind(&host.device, kind, target, false);
+            let after = PREWARM_COUNT[idx].load(Ordering::Acquire);
+            tracing::info!(?kind, before, after, target, "buffer heap: host staging reserve after pipeline warmup");
+        }
+    });
+}
+
+/// Fill virgin zeroed ranges while the title is held after pipeline warmup.
+/// Used when render-time refill is disabled.
+pub(crate) fn prewarm_zeroed_after_pipelines() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if !std::env::var_os("LARP_HEAP_PREWARM_ZEROED_AFTER_PIPELINES").is_some_and(|value| value == "1")
+        || zeroed_prewarm_refill_enabled()
+        || !alloc_prewarm_opt_enabled()
+        || !uav_pool_opt_enabled()
+    {
+        return;
+    }
+    let Some(host) = crate::host::initialized(crate::host::host_cell()) else {
+        return;
+    };
+    ONCE.call_once(|| {
+        let target = zeroed_card_prewarm_target();
+        let before = ZEROED_PREWARM_COUNT.load(Ordering::Acquire);
+        fill_zeroed_prewarm(&host.device, target);
+        let after = ZEROED_PREWARM_COUNT.load(Ordering::Acquire);
+        tracing::info!(before, after, target, "buffer heap: zeroed reserve after pipeline warmup");
+    });
+}
+
+fn fill_prewarm_kind(device: &ID3D12Device, kind: Kind, target: usize, pace: bool) {
+    let idx = kind as usize;
+    let backoff = if pace && kind == Kind::Upload { upload_refill_backoff() } else { None };
+    while PREWARM_COUNT[idx].load(Ordering::Acquire) < target {
+        if backoff.is_some_and(|until| crate::host::now_ms() < until.load(Ordering::Relaxed)) {
+            break;
+        }
+        let current_target = effective_prewarm_target_now(kind);
+        let current_target = if !pace && kind == Kind::Upload {
+            upload_reserve_after_pipelines(current_target).min(target)
+        } else {
+            current_target
+        };
+        if !alloc_prewarm_opt_enabled()
+            || PREWARM_COUNT[idx].load(Ordering::Acquire) >= current_target
+            || pool_lock(kind).refused
+        {
+            break;
+        }
+        let desc = heap_desc(kind);
+        let mut heap: Option<ID3D12Heap> = None;
+        let start = backoff.map(|_| std::time::Instant::now());
+        let made = {
+            if pace && kind == Kind::Upload && upload_refill_blocked_by_commit() {
+                let _zone = larp_tracy::zone!("buffer heap prewarm: yield to committed create");
+                break;
+            }
+            let _zone = larp_tracy::zone!("buffer heap prewarm: CreateHeap", "kind={kind:?}");
+            // SAFETY: plain heap creation on the live device, outside pool and reserve locks.
+            unsafe { device.CreateHeap(&desc, &mut heap) }
+        };
+        if let (Some(until), Some(delay)) = (backoff, start.and_then(|at| upload_refill_delay_ms(at.elapsed()))) {
+            until.store(crate::host::now_ms().saturating_add(delay), Ordering::Relaxed);
+            let _zone = larp_tracy::zone!("buffer heap prewarm: defer upload refill", "delay_ms={delay}");
+        }
+        let Some(heap) = made.ok().and(heap) else {
+            break;
+        };
+        crate::made::at("heap of placed buffers (prewarm)", HEAP);
+        crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+        crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
+
+        let overflow = {
+            let mut reserve = PREWARM_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+            if reserve.heaps[idx].len() < target {
+                reserve.heaps[idx].push(SendHeap(heap));
+                PREWARM_COUNT[idx].store(reserve.heaps[idx].len(), Ordering::Release);
+                None
+            } else {
+                Some(heap)
+            }
+        };
+        if let Some(extra) = overflow {
+            crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            enqueue_heap_drop(extra);
+            break;
         }
     }
 }
@@ -997,42 +1275,7 @@ fn prewarm_worker_loop(dev: PrewarmDevice) {
                 continue;
             }
 
-            while PREWARM_COUNT[idx].load(Ordering::Acquire) < target {
-                let current_target = effective_prewarm_target_now(kind);
-                if !alloc_prewarm_opt_enabled()
-                    || PREWARM_COUNT[idx].load(Ordering::Acquire) >= current_target
-                    || pool_lock(kind).refused
-                {
-                    break;
-                }
-                let desc = heap_desc(kind);
-                let mut heap: Option<ID3D12Heap> = None;
-                // SAFETY: plain heap creation on live device, outside all locks.
-                let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-                let Some(heap) = made.ok().and(heap) else {
-                    break;
-                };
-                crate::made::at("heap of placed buffers (prewarm)", HEAP);
-                crate::hostmem::heap_of_pieces(kind.place(), HEAP);
-                crate::host::name(&heap, || "a prewarmed heap of placed buffers".into());
-
-                let overflow = {
-                    let mut reserve = PREWARM_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
-                    if reserve.heaps[idx].len() < target {
-                        reserve.heaps[idx].push(SendHeap(heap));
-                        PREWARM_COUNT[idx].store(reserve.heaps[idx].len(), Ordering::Release);
-                        None
-                    } else {
-                        Some(heap)
-                    }
-                };
-                if let Some(extra) = overflow {
-                    crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
-                    COUNT[3].fetch_add(1, Ordering::Relaxed);
-                    enqueue_heap_drop(extra);
-                    break;
-                }
-            }
+            fill_prewarm_kind(&device, kind, target, true);
         }
 
         if (mask & PREWARM_BIT_CARD_ZEROED) != 0 {
@@ -1040,46 +1283,57 @@ fn prewarm_worker_loop(dev: PrewarmDevice) {
             if target == 0 {
                 continue;
             }
-            if pool_lock(Kind::Card).refused || !prewarm_headroom_now(Kind::Card) {
+            let can_prewarm = {
+                let _zone = larp_tracy::zone!("buffer heap: check zeroed reserve headroom on worker");
+                !pool_lock(Kind::Card).refused && prewarm_headroom_now(Kind::Card)
+            };
+            if !can_prewarm {
                 drain_zeroed_prewarm();
                 continue;
             }
-            while ZEROED_PREWARM_COUNT.load(Ordering::Acquire) < target {
-                if !alloc_prewarm_opt_enabled()
-                    || !uav_pool_opt_enabled()
-                    || !prewarm_headroom_now(Kind::Card)
-                    || pool_lock(Kind::Card).refused
-                {
-                    break;
-                }
-                let desc = heap_desc_zeroed_card();
-                let mut heap: Option<ID3D12Heap> = None;
-                // SAFETY: plain zeroed heap creation on live device, outside all locks.
-                let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-                let Some(heap) = made.ok().and(heap) else {
-                    break;
-                };
-                crate::made::at("heap of placed zeroed buffers (prewarm)", HEAP);
-                crate::hostmem::heap_of_pieces(Kind::Card.place(), HEAP);
-                crate::host::name(&heap, || "a prewarmed zeroed heap of placed buffers".into());
+            fill_zeroed_prewarm(&device, target);
+        }
+    }
+}
 
-                let overflow = {
-                    let mut reserve = ZEROED_PREWARM_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
-                    if reserve.len() < target {
-                        reserve.push(SendHeap(heap));
-                        ZEROED_PREWARM_COUNT.store(reserve.len(), Ordering::Release);
-                        None
-                    } else {
-                        Some(heap)
-                    }
-                };
-                if let Some(extra) = overflow {
-                    crate::hostmem::heap_of_pieces_gone(Kind::Card.place(), HEAP);
-                    COUNT[3].fetch_add(1, Ordering::Relaxed);
-                    enqueue_heap_drop(extra);
-                    break;
-                }
+fn fill_zeroed_prewarm(device: &ID3D12Device, target: usize) {
+    while ZEROED_PREWARM_COUNT.load(Ordering::Acquire) < target {
+        if !alloc_prewarm_opt_enabled()
+            || !uav_pool_opt_enabled()
+            || !prewarm_headroom_now(Kind::Card)
+            || pool_lock(Kind::Card).refused
+        {
+            break;
+        }
+        let desc = heap_desc_zeroed_card();
+        let mut heap: Option<ID3D12Heap> = None;
+        let made = {
+            let _zone = larp_tracy::zone!("buffer heap prewarm: CreateHeap zeroed");
+            // SAFETY: plain zeroed heap creation on live device, outside all locks.
+            unsafe { device.CreateHeap(&desc, &mut heap) }
+        };
+        let Some(heap) = made.ok().and(heap) else {
+            break;
+        };
+        crate::made::at("heap of placed zeroed buffers (prewarm)", HEAP);
+        crate::hostmem::heap_of_pieces(Kind::Card.place(), HEAP);
+        crate::host::name(&heap, || "a prewarmed zeroed heap of placed buffers".into());
+
+        let overflow = {
+            let mut reserve = ZEROED_PREWARM_RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+            if reserve.len() < target {
+                reserve.push(SendHeap(heap));
+                ZEROED_PREWARM_COUNT.store(reserve.len(), Ordering::Release);
+                None
+            } else {
+                Some(heap)
             }
+        };
+        if let Some(extra) = overflow {
+            crate::hostmem::heap_of_pieces_gone(Kind::Card.place(), HEAP);
+            COUNT[3].fetch_add(1, Ordering::Relaxed);
+            enqueue_heap_drop(extra);
+            break;
         }
     }
 }
@@ -1099,8 +1353,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     {
         let mut pool = pool_lock(kind);
         if let Some(found) = take_from_pool_locked(&mut pool, len) {
+            let refill = kind != Kind::Upload || !upload_refill_on_growth()
+                || should_nudge_upload_from_pool(
+                    &mut pool,
+                    len,
+                    PREWARM_COUNT[Kind::Upload as usize].load(Ordering::Acquire),
+                );
             drop(pool);
-            nudge_prewarm(device, kind);
+            if refill {
+                nudge_prewarm(device, kind);
+            }
             return Some(found);
         }
         if pool.refused {
@@ -1430,6 +1692,7 @@ fn take_zeroed_card(device: &ID3D12Device, len: u64) -> Option<(ID3D12Heap, usiz
     {
         let mut pool = pool_lock(Kind::Card);
         if let Some((i, at)) = pick_virgin_mut(&mut pool.heaps, |h| &mut h.space, len) {
+            let _zone = larp_tracy::zone!("buffer heap: use zeroed tail");
             let heap = pool.heaps[i].as_ref()?.heap.clone();
             drop(pool);
             nudge_zeroed_prewarm(device);
@@ -1442,6 +1705,7 @@ fn take_zeroed_card(device: &ID3D12Device, len: u64) -> Option<(ID3D12Heap, usiz
     if alloc_prewarm_opt_enabled()
         && let Some(heap) = pop_zeroed_prewarmed_heap()
     {
+        let _zone = larp_tracy::zone!("buffer heap: use zeroed reserve");
         nudge_zeroed_prewarm(device);
         let made = Heap { heap: heap.clone(), space: FreeSpace::new_zeroed_with_first_cut(len) };
         let mut pool = pool_lock(Kind::Card);
@@ -1458,6 +1722,7 @@ fn take_zeroed_card(device: &ID3D12Device, len: u64) -> Option<(ID3D12Heap, usiz
         return Some((heap, number, 0));
     }
     nudge_zeroed_prewarm(device);
+    let _zone = larp_tracy::zone!("buffer heap: zeroed reserve unavailable", "bytes={len}");
     None
 }
 
@@ -1474,10 +1739,6 @@ pub(crate) fn uav_buffer_zeroed(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > HEAP {
-        return None;
-    }
-    let (heap, number, at) = take_zeroed_card(device, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -1489,16 +1750,33 @@ pub(crate) fn uav_buffer_zeroed(
         Flags: flags,
         ..Default::default()
     };
+    place_zeroed_card(device, pool, len, |heap, at, made| {
+        // SAFETY: a zeroed heap of ours and an untouched slice.
+        unsafe { device.CreatePlacedResource(heap, at, &desc, state, None, made) }
+    })
+}
+
+/// Creates the caller's resource in a virgin zeroed range, then attaches
+/// the same lifetime tracking used by the legacy-layout UAV buffers.
+pub(crate) fn place_zeroed_card(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    create: impl FnOnce(&ID3D12Heap, u64, &mut Option<ID3D12Resource>) -> windows::core::Result<()>,
+) -> Option<ID3D12Resource> {
+    let (heap, number, at) = take_zeroed_card(device, len)?;
     let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: a zeroed heap of ours and an untouched virgin piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = {
+        let _zone = larp_tracy::zone!("buffer heap: create zeroed placed buffer", "bytes={len}");
+        create(&heap, at, &mut made)
+    };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(Kind::Card, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
                 error = ?placed.err(),
-                size,
+                bytes = len,
                 "a zeroed UAV buffer could not be placed in a heap of ours: committed instead (said once)"
             );
         });

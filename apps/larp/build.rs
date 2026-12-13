@@ -5,8 +5,8 @@
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
-//! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
+//! that is missing or older than the source or its includes, and a
+//! `.views` or `.interface` file beside a
 //! source is copied beside the output. A file that fails, or is misnamed,
 //! fails the build.
 //!
@@ -22,6 +22,7 @@
 //! wrote into that folder is therefore followed by one more run of the
 //! script, which writes nothing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -63,16 +64,40 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
-            *newest = (*newest).max(modified(&path));
+/// Every literal local include, even inside conditional branches. Unknown
+/// include forms rebuild this shader so the compiler resolves them itself.
+fn dependency_time(path: &Path, source: &str, seen: &mut HashSet<PathBuf>) -> Option<SystemTime> {
+    let mut newest = modified(path)?;
+    for line in source.trim_start_matches('\u{feff}').lines().map(str::trim_start) {
+        if line.trim_end().ends_with('\\') || line.contains("??/") {
+            return None;
+        }
+        if line.starts_with("//") {
+            continue;
+        }
+        if line.contains("??=") || line.contains("%:") {
+            return None;
+        }
+        let Some((prefix, directive)) = line.split_once('#') else { continue; };
+        let directive = directive.trim_start();
+        if !prefix.is_empty() && directive.starts_with("include") {
+            return None;
+        }
+        if !prefix.is_empty() {
+            continue;
+        }
+        if directive.starts_with('/') {
+            return None;
+        }
+        let Some(include) = directive.strip_prefix("include").map(str::trim_start) else { continue; };
+        let (file, _) = include.strip_prefix('"')?.split_once('"')?;
+        let path = path.parent()?.join(file).canonicalize().ok()?;
+        if seen.insert(path.clone()) {
+            let contents = std::fs::read_to_string(&path).ok()?;
+            newest = newest.max(dependency_time(&path, &contents, seen)?);
         }
     }
+    Some(newest)
 }
 
 fn dxc() -> PathBuf {
@@ -130,6 +155,19 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
+    let grouped_lighting = to.components().any(|part| part.as_os_str() == "lighting-raw-loads");
+    if grouped_lighting {
+        command.arg("-DLARP_LIGHTING_GROUP_RAW_LOADS");
+    }
+    let structured = to.components().any(|part| part.as_os_str() == "structured-cascades");
+    if structured && from.parent().and_then(Path::file_name).is_some_and(|name| name == "replace") {
+        command.arg("-DLARP_GATHER_CASCADES");
+    }
+    if grouped_lighting || structured {
+        // Keep the opt-in sidecar compatible with the Windows SDK validator even
+        // when cross-building with a newer DXC.
+        command.args(["-validator-version", "1.8"]);
+    }
     let run = command
         .arg(from)
         .arg("-Fo")
@@ -166,9 +204,8 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
-    newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
+    let mut inputs_for_cargo = HashSet::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -194,14 +231,23 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut included = HashSet::new();
+        let inputs = dependency_time(path, &source, &mut included);
+        inputs_for_cargo.extend(included);
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let use_16bit = wants_16bit_types(&source);
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let grouped_lighting = matches!(name, "2fe078146e7045ff.compute" | "915ed81ea580a276.compute" | "87df99711607dd60.compute");
+        let gather = matches!(name, "915ed81ea580a276.compute" | "87df99711607dd60.compute");
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
         ]
         .into_iter()
         .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
+        .chain(grouped_lighting.then(|| (out.join("lighting-raw-loads"), Some(1_000_000), "-O3")))
+        .chain(grouped_lighting.then(|| (out.join("lighting-raw-loads").join("heap-2097152"), Some(2_097_152), "-O3")))
+        .chain(gather.then(|| (out.join("structured-cascades"), Some(1_000_000), "-O3")))
+        .chain(gather.then(|| (out.join("structured-cascades").join("heap-2097152"), Some(2_097_152), "-O3")))
         .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-O2")))
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-O2")
@@ -210,10 +256,29 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            if inputs.is_some_and(|last| modified(&to).is_some_and(|made| made >= last)) {
                 continue;
             }
             jobs.push((path.as_path(), to, profile, heap_size, opt_flag, use_16bit));
+        }
+    }
+    let structured = shaders.join("structured-cascades").join("191ecaed66eea3b1.compute.hlsl");
+    let structured_source = std::fs::read_to_string(&structured)
+        .unwrap_or_else(|e| panic!("{}: {e}", structured.display()));
+    let mut included = HashSet::new();
+    let structured_inputs = dependency_time(&structured, &structured_source, &mut included);
+    inputs_for_cargo.extend(included);
+    let mut inputs_for_cargo: Vec<_> = inputs_for_cargo.into_iter().collect();
+    inputs_for_cargo.sort();
+    for path in inputs_for_cargo {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    for (heap_size, subdir) in [(1_000_000, ""), (2_097_152, "heap-2097152")] {
+        let dir = out.join("structured-cascades").join(subdir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let to = dir.join("191ecaed66eea3b1.compute.dxil");
+        if !structured_inputs.is_some_and(|last| modified(&to).is_some_and(|made| made >= last)) {
+            jobs.push((&structured, to, "cs_6_6", Some(heap_size), "-O2", false));
         }
     }
     if !jobs.is_empty() {

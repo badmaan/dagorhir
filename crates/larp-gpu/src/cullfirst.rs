@@ -30,7 +30,7 @@ pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
 }
 
 /// A program name without its group (`group:`) and its hash suffix (`_445ed429`).
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     let name = name.rsplit(':').next().unwrap_or(name);
     match name.rsplit_once('_') {
         Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,

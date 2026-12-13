@@ -32,7 +32,7 @@ pub struct Pieces {
     /// address or, for bind & 4, a constant-view record made from it.
     pub create: Function,
     /// `tex_lock(lock) -> byte`: points the lock at a texture's or a
-    /// buffer's memory (`rage_tex_lock`: +0 the pointer, +8 and +0xC the
+    /// buffer's memory (`tex_lock`: +0 the pointer, +8 and +0xC the
     /// pitches, +0x10 the resource to unmap, +0x18 the size, +0x30 the
     /// resource, +0x38 the subresource).
     pub lock: Function,
@@ -174,10 +174,10 @@ pub struct StreamedChunks {
 /// The write-combined heap's write windows: where a buffer there is
 /// written by the CPU and where it stops being written (`larp_gpu`
 /// `wcheap`). `tex_lock` and `gbuf_create_resource`, whose events it hears
-/// too, are replaced whole with them inside ([`Pieces`]). The lock (`rage_tex_lock`, 64 bytes): +0 the pointer, +0x18
+/// too, are replaced whole with them inside ([`Pieces`]). The lock (`tex_lock`, 64 bytes): +0 the pointer, +0x18
 /// the size (four bytes), +0x30 the resource, +0x3C the mode (a byte: 1
 /// read, 2 write, 3 read-write, 4 discard, 5 no-overwrite). The buffer
-/// (`rage_gpu_buffer`): +8 the count (four bytes), +0xC the stride (low 12
+/// (`gpu_buffer`): +8 the count (four bytes), +0xC the stride (low 12
 /// bits of two bytes), +0x10 mem_flags (two bytes: cpu_kind in bits 0-1,
 /// bit 2 memory it owns, & 0x1F80 is 0x980 for a texture), +0x18 the
 /// memory.
@@ -260,7 +260,7 @@ pub struct WcHeapWrites {
 #[derive(Debug, Clone, Copy)]
 pub struct WatchedRings {
     /// Offsets in the image of the globals that hold them
-    /// (`rage_gpu_buffer_ring *`: members +0, flags +0x18, counter +0x20).
+    /// (`gpu_buffer_ring *`: members +0, flags +0x18, counter +0x20).
     pub rings: &'static [usize],
     /// The thread's flags byte in the title's static TLS block, and the
     /// bits tested: set, the snapshot count is used, else the live one.
@@ -589,7 +589,7 @@ pub struct MipCounts {
     /// classes), the three job limits (u32 each, 4 apart), and
     /// `g_mem_stream_starved` (byte, set when a job's page budget refused
     /// an entry; cleared once a frame by `xmem_stream_pressure_frame_update_q`).
-    /// The texture's `rage_tex_desc` is at +0x38 (u16 width, height, u8
+    /// The texture's `tex_desc` is at +0x38 (u16 width, height, u8
     /// format at +7, mip levels at +0xA). Then `g_mem_stream_pressure`
     /// (byte, 1 while frames are starved), `g_mem_stream_pressure_reserve`,
     /// `g_mem_stream_pool_used`, `g_mem_stream_pool_budget` (u64 bytes
@@ -1209,6 +1209,13 @@ pub struct SpatialAudioInit {
     pub force_stereo_rva: usize,
 }
 
+/// The title's fence wait and its default comparison helper.
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1239,6 +1246,7 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1295,7 +1303,6 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
-    pub slew_cam: Option<SlewCam>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1513,6 +1520,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
     }),
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -2209,255 +2224,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
-    slew_cam: Some(SlewCam {
-        // Cheat_ProcessPadInput: push rsi; push rdi; push rbx; sub rsp, 0x30 (7B PIC).
-        tick_hook: Function {
-            rva: 0x01BA_E8B0,
-            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30],
-            rip_relative: &[],
-        },
-        tick_hook_check: SlewSite {
-            name: "CHEAT_PROCESS_PAD_INPUT",
-            rva: 0x01BA_E8B0,
-            bytes: &[
-                0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x35, 0x93, 0x56, 0xE0, 0x08, 0xB1,
-                0x01, 0x83, 0xCE, 0x08, 0xE8, 0x49, 0xEA, 0x40, 0x03,
-            ],
-        },
-        find_player_ped: SlewSite {
-            name: "FIND_PLAYER_PED",
-            rva: 0x004B_0330,
-            bytes: &[0x84, 0xC9, 0x75, 0x08, 0x48, 0x8B, 0x05, 0xFD, 0x6A, 0x6A, 0x0A, 0xC3],
-        },
-        local_player_ped: 0x0AB5_6E38,
-        script_lock_read: SlewSite {
-            name: "SCRIPT_LOCK_READ",
-            rva: 0x03CD_64AF,
-            bytes: &[0x48, 0x8D, 0x3D, 0x2A, 0xE0, 0xDF, 0x06],
-        },
-        script_lock: 0x0AAD_44E0,
-        lock_enter: SlewSite {
-            name: "LOCK_ENTER",
-            rva: 0x0000_4B40,
-            bytes: &[
-                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x69,
-                0x1C, 0x48, 0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58,
-            ],
-        },
-        lock_leave: SlewSite {
-            name: "LOCK_LEAVE",
-            rva: 0x04D9_DAB0,
-            bytes: &[
-                0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0x00, 0x00, 0x00, 0x00,
-                0xFF, 0xFF, 0xFF, 0xFF, 0x44, 0x8D, 0x48, 0xFF, 0x48, 0x89,
-            ],
-        },
-        cam_script_director: SlewSite {
-            name: "CAM_SCRIPT_DIRECTOR",
-            rva: 0x04EE_7630,
-            bytes: &[0x48, 0x8B, 0x05, 0xB9, 0x76, 0xB1, 0x04, 0xC3],
-        },
-        cam_script_create: SlewSite {
-            name: "CAM_SCRIPT_CREATE",
-            rva: 0x05A7_34C0,
-            bytes: &[
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0xCB, 0xC4, 0x10, 0x05, 0x01, 0x75,
-                0x66, 0x48, 0x89, 0xCF, 0x89, 0xD1, 0xBA, 0x88, 0xCE, 0x12,
-            ],
-        },
-        cam_script_create_body: 0x0F,
-        cam_default_scripted: 0x0192_86A9,
-        cam_script_destroy: SlewSite {
-            name: "CAM_SCRIPT_DESTROY",
-            rva: 0x057F_3240,
-            bytes: &[
-                0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0x89, 0xD1, 0xE8, 0x8F,
-                0x77, 0x34, 0xFC, 0x48, 0x85, 0xC0, 0x74, 0x57, 0x48, 0x8D,
-            ],
-        },
-        cam_director_start_rendering: SlewSite {
-            name: "CAM_DIRECTOR_START_RENDERING",
-            rva: 0x05B7_EDC0,
-            bytes: &[
-                0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x85, 0xD2, 0x75, 0x15,
-                0xC7, 0x81, 0x58, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-            ],
-        },
-        cam_director_stop_rendering: SlewSite {
-            name: "CAM_DIRECTOR_STOP_RENDERING",
-            rva: 0x018E_DFA0,
-            bytes: &[
-                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x85, 0xD2,
-                0x75, 0x17, 0xC7, 0x81, 0x58, 0x02, 0x00, 0x00, 0x03, 0x00,
-            ],
-        },
-        cam_director_render_state_at: 600,
-        focus_set_pos: SlewSite {
-            name: "FOCUS_SET_POS",
-            rva: 0x0275_FF60,
-            bytes: &[
-                0xC7, 0x05, 0xB6, 0x6F, 0x3F, 0x08, 0x02, 0x00, 0x00, 0x00, 0xC5, 0xF8, 0x28, 0x01,
-                0xC5, 0xF8, 0x29, 0x05, 0xBA, 0x6F, 0x3F, 0x08, 0xC5, 0xF8,
-            ],
-        },
-        focus_clear: SlewSite {
-            name: "FOCUS_CLEAR",
-            rva: 0x0588_5500,
-            bytes: &[0xC7, 0x05, 0x16, 0x1A, 0x2D, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3],
-        },
-        does_cam_exist: SlewSite {
-            name: "DOES_CAM_EXIST",
-            rva: 0x03CD_0250,
-            bytes: &[
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78,
-                0x31, 0x48,
-            ],
-        },
-        set_cam_active: SlewSite {
-            name: "SET_CAM_ACTIVE",
-            rva: 0x03CD_64A0,
-            bytes: &[
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78,
-                0x2E, 0x48,
-            ],
-        },
-        set_cam_coord: SlewSite {
-            name: "SET_CAM_COORD",
-            rva: 0x03CD_6540,
-            bytes: &[
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78,
-                0x3D, 0x48,
-            ],
-        },
-        set_cam_rot: SlewSite {
-            name: "SET_CAM_ROT",
-            rva: 0x03CD_67E0,
-            bytes: &[
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78,
-                0x41, 0x48,
-            ],
-        },
-        set_cam_fov: SlewSite {
-            name: "SET_CAM_FOV",
-            rva: 0x03CD_6640,
-            bytes: &[
-                0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78,
-                0x2C, 0x48,
-            ],
-        },
-    }),
 }];
-
-/// A title code site whose exact prologue bytes are verified before the
-/// opt-in whole-map slew camera installs its detour or calls into it.
-#[derive(Debug, Clone, Copy)]
-pub struct SlewSite {
-    pub name: &'static str,
-    pub rva: usize,
-    pub bytes: &'static [u8],
-}
-
-impl SlewSite {
-    /// Checks whether `actual` bytes in the mapped title image match `self.bytes`,
-    /// accepting TLS-patched `mov r64, gs:[0x58]` (`call <tls_thunk>; nop4`).
-    pub fn matches(&self, actual: &[u8]) -> bool {
-        const TLS_NOP4: [u8; 4] = [0x0F, 0x1F, 0x40, 0x00];
-        let expected = self.bytes;
-        if actual.len() != expected.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < expected.len() {
-            if Self::is_gs_tls_load_prefix(&expected[i..]) {
-                let mut span = 6;
-                while span < 9 && i + span < expected.len() && expected[i + span] == 0x00 {
-                    span += 1;
-                }
-                let raw_ok = actual[i..i + span] == expected[i..i + span];
-                let patched_ok = actual[i] == 0xE8
-                    && (5..span).all(|k| actual[i + k] == TLS_NOP4[k - 5]);
-                if !raw_ok && !patched_ok {
-                    return false;
-                }
-                i += span;
-            } else {
-                if actual[i] != expected[i] {
-                    return false;
-                }
-                i += 1;
-            }
-        }
-        true
-    }
-
-    pub fn is_gs_tls_load_prefix(bytes: &[u8]) -> bool {
-        if bytes.len() < 6 {
-            return false;
-        }
-        let rex = bytes[1];
-        let reg = usize::from((bytes[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
-        bytes[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
-            && bytes[2] == 0x8B
-            && (bytes[3] & 0xC7) == 0x04
-            && bytes[4] == 0x25
-            && bytes[5] == 0x58
-            && reg != 4
-    }
-}
-
-/// Verified RVAs and prologue signatures for the opt-in whole-map flying +
-/// spinning camera slew driver (`LARP_SLEW_CAM=whole_map`).
-#[derive(Debug, Clone, Copy)]
-pub struct SlewCam {
-    pub tick_hook: Function,
-    pub tick_hook_check: SlewSite,
-    pub find_player_ped: SlewSite,
-    pub local_player_ped: usize,
-    pub script_lock_read: SlewSite,
-    pub script_lock: usize,
-    pub lock_enter: SlewSite,
-    pub lock_leave: SlewSite,
-    pub cam_script_director: SlewSite,
-    pub cam_script_create: SlewSite,
-    pub cam_script_create_body: usize,
-    pub cam_default_scripted: u32,
-    pub cam_script_destroy: SlewSite,
-    pub cam_director_start_rendering: SlewSite,
-    pub cam_director_stop_rendering: SlewSite,
-    pub cam_director_render_state_at: usize,
-    pub focus_set_pos: SlewSite,
-    pub focus_clear: SlewSite,
-    pub does_cam_exist: SlewSite,
-    pub set_cam_active: SlewSite,
-    pub set_cam_coord: SlewSite,
-    pub set_cam_rot: SlewSite,
-    pub set_cam_fov: SlewSite,
-}
-
-impl SlewCam {
-    pub fn verification_sites(&self) -> [SlewSite; 17] {
-        [
-            self.tick_hook_check,
-            self.find_player_ped,
-            self.script_lock_read,
-            self.lock_enter,
-            self.lock_leave,
-            self.cam_script_director,
-            self.cam_script_create,
-            self.cam_script_destroy,
-            self.cam_director_start_rendering,
-            self.cam_director_stop_rendering,
-            self.focus_set_pos,
-            self.focus_clear,
-            self.does_cam_exist,
-            self.set_cam_active,
-            self.set_cam_coord,
-            self.set_cam_rot,
-            self.set_cam_fov,
-        ]
-    }
-}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a

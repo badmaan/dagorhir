@@ -4,7 +4,7 @@
 //! camera control (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
-//! TrustNo1, git.gtahub.st/trustno1/Darner): the look hook and the radial
+//! TrustNo1, TrustNo1/Darner): the look hook and the radial
 //! wheel check.
 //!
 //! Hooks `look_pull` (`0x140e4e3d0`), the one consumer that fills the

@@ -23,6 +23,7 @@
 #include "D3D12MemAlloc.h"
 
 #include <combaseapi.h>
+#include <atomic>
 #include <mutex>
 #include <algorithm>
 #include <utility>
@@ -4842,6 +4843,9 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// Adapted from Vodka 0.6.3. Set once when the host texture allocator starts.
+std::atomic<bool> g_LarpTlsfNarrowSearch{false};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4984,8 +4988,20 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
         }
     }
 
-    // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // TLSF lists are monotonic by size. Lower lists cannot fit the request.
+    // An empty upper bitmap means no lists at or above sizeForNextList
+    // contain a block. Preserve the original walk order within these bounds.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed) && !IsVirtual() && m_MemoryClasses < 32)
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
@@ -5488,6 +5504,21 @@ private:
 #endif // _D3D12MA_MEMORY_BLOCK
 
 #ifndef _D3D12MA_NORMAL_BLOCK
+struct FailedBlockRequest
+{
+    UINT64 size = 0;
+    UINT64 alignment = 0;
+    UINT32 strategy = 0;
+    bool upperAddress = false;
+
+    bool Matches(UINT64 requestedSize, UINT64 requestedAlignment,
+        UINT32 requestedStrategy, bool requestedUpperAddress) const
+    {
+        return size == requestedSize && alignment == requestedAlignment &&
+            strategy == requestedStrategy && upperAddress == requestedUpperAddress;
+    }
+};
+
 /*
 Represents a single block of device memory (heap) with all the data about its
 regions (aka suballocations, Allocation), assigned and free.
@@ -5497,6 +5528,8 @@ class NormalBlock : public MemoryBlock
 {
 public:
     BlockMetadata* m_pMetadata;
+    // Accessed under the same block-vector lock as the heap metadata.
+    FailedBlockRequest m_FailedRequest;
 
     NormalBlock(
         AllocatorPimpl* allocator,
@@ -5844,6 +5877,7 @@ public:
     void SetSpareBlocks(size_t count);
     // larp: the empty blocks held now.
     size_t GetEmptyBlockCount();
+    bool PrewarmEmptyBlock(size_t targetEmpty);
 
 private:
     AllocatorPimpl* const m_hAllocator;
@@ -5859,6 +5893,7 @@ private:
     ID3D12ProtectedResourceSession* const m_ProtectedSession;
     const D3D12_RESIDENCY_PRIORITY m_ResidencyPriority;
     PoolPimpl* const m_Pool;
+    const bool m_CacheBlockMiss;
     /* larp: upstream keeps at most one block that is completely empty (a hysteresis
     against making and destroying an ID3D12Heap in turn). Here empty blocks stay up to
     m_SpareBlocks, which the layer sets by the card's room (the default is upstream's one).
@@ -5867,6 +5902,7 @@ private:
     size_t m_SpareBlocks;
     size_t m_EmptyBlockCount;
     D3D12MA_RW_MUTEX m_Mutex;
+    D3D12MA_MUTEX m_GrowthMutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
     UINT m_NextBlockId;
@@ -5892,6 +5928,18 @@ private:
         const ALLOCATION_DESC& allocDesc,
         Allocation** pAllocation);
 
+    HRESULT AllocateFixedPage(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        Allocation** pAllocation);
+
+    HRESULT AllocateExisting(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        Allocation** pAllocation);
+
     HRESULT AllocateFromBlock(
         NormalBlock* pBlock,
         UINT64 size,
@@ -5912,6 +5960,8 @@ private:
     HRESULT CreateBlock(
         UINT64 blockSize,
         size_t* pNewBlockIndex);
+    HRESULT InitBlock(UINT64 blockSize, UINT id, NormalBlock** ppBlock);
+    void AddEmptyBlock(NormalBlock* pBlock);
 };
 #endif // _D3D12MA_BLOCK_VECTOR
 
@@ -6287,6 +6337,10 @@ public:
     void CalculateStatistics(TotalStatistics& outStats, DetailedStatistics outCustomHeaps[2] = NULL);
 
     void GetBudget(Budget* outLocalBudget, Budget* outNonLocalBudget);
+    void GetLocalStatistics(Statistics& outStats) const
+    {
+        m_Budget.GetStatistics(outStats, DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY);
+    }
     void GetBudgetForHeapProperties(Budget& outBudget, const D3D12_HEAP_PROPERTIES& heapProps);
 
     void BuildStatsString(WCHAR** ppStatsString, BOOL detailedMap);
@@ -8630,6 +8684,7 @@ BlockVector::BlockVector(
     m_ProtectedSession(pProtectedSession),
     m_ResidencyPriority(residencyPriority),
     m_Pool(pool),
+    m_CacheBlockMiss(pool != NULL && (pool->GetDesc().Flags & POOL_FLAG_CACHE_BLOCK_MISS) != 0),
     m_SpareBlocks(1),
     m_EmptyBlockCount(0),
     m_Blocks(hAllocator->GetAllocs()),
@@ -8669,6 +8724,12 @@ HRESULT BlockVector::Allocate(
     size_t allocationCount,
     Allocation** pAllocations)
 {
+    if (allocationCount == 1 && m_ExplicitBlockSize && m_Pool != NULL &&
+        (m_Pool->GetDesc().Flags & POOL_FLAG_UNLOCKED_GROWTH) != 0)
+    {
+        return AllocateFixedPage(size, alignment, allocDesc, pAllocations);
+    }
+
     size_t allocIndex;
     HRESULT hr = S_OK;
 
@@ -8701,6 +8762,68 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+HRESULT BlockVector::AllocateFixedPage(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    Allocation** pAllocation)
+{
+    *pAllocation = NULL;
+    if (size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
+        return E_OUTOFMEMORY;
+
+    const bool deferBudget = (m_Pool->GetDesc().Flags & POOL_FLAG_DEFER_BUDGET_QUERY) != 0;
+    const auto availableBudget = [&] {
+        Budget budget = {};
+        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
+        return budget.UsageBytes < budget.BudgetBytes ? budget.BudgetBytes - budget.UsageBytes : 0;
+    };
+    const UINT64 freeMemory = deferBudget ? UINT64_MAX : availableBudget();
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (SUCCEEDED(AllocateExisting(size, alignment, allocDesc, pAllocation)))
+            return S_OK;
+        if ((allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) != 0)
+            return E_OUTOFMEMORY;
+    }
+
+    // Demand misses wait for at most one creator per pool. Ordinary
+    // allocations and releases can continue using the published blocks.
+    MutexLock growth(m_GrowthMutex, m_hAllocator->UseMutex());
+    UINT id;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (SUCCEEDED(AllocateExisting(size, alignment, allocDesc, pAllocation)))
+            return S_OK;
+        if (m_Blocks.size() >= m_MaxBlockCount)
+            return E_OUTOFMEMORY;
+        id = m_NextBlockId++;
+    }
+
+    if ((allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) != 0 &&
+        (deferBudget ? availableBudget() : freeMemory) < m_PreferredBlockSize)
+        return E_OUTOFMEMORY;
+
+    NormalBlock* block;
+    HRESULT hr = InitBlock(m_PreferredBlockSize, id, &block);
+    if (FAILED(hr))
+        return hr;
+
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_Blocks.size() < m_MaxBlockCount)
+        {
+            AddEmptyBlock(block);
+            return AllocateFromBlock(block, size, alignment, allocDesc.Flags, allocDesc.pPrivateData,
+                allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK, pAllocation);
+        }
+        // A concurrent prewarm may already have filled the pool's last slot.
+        hr = AllocateExisting(size, alignment, allocDesc, pAllocation);
+    }
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), block);
+    return hr;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -8720,6 +8843,8 @@ void BlockVector::Free(Allocation* hAllocation)
         NormalBlock* pBlock = hAllocation->m_Placed.block;
 
         pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+        if (m_CacheBlockMiss)
+            pBlock->m_FailedRequest.size = 0;
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
         const size_t blockCount = m_Blocks.size();
@@ -8903,6 +9028,48 @@ size_t BlockVector::GetEmptyBlockCount()
     return m_EmptyBlockCount;
 }
 
+bool BlockVector::PrewarmEmptyBlock(size_t targetEmpty)
+{
+    if (!m_ExplicitBlockSize)
+        return false;
+
+    const auto needsBlock = [&] {
+        return m_EmptyBlockCount < D3D12MA_MIN(targetEmpty, m_SpareBlocks) &&
+            m_Blocks.size() < m_MaxBlockCount;
+    };
+
+    UINT id;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (!needsBlock())
+            return false;
+        id = m_NextBlockId++;
+    }
+
+    // Keep driver work outside the lock so allocations can use existing heaps.
+    Budget budget = {};
+    m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
+    if (budget.BudgetBytes < budget.UsageBytes ||
+        budget.BudgetBytes - budget.UsageBytes < m_PreferredBlockSize)
+        return false;
+    NormalBlock* pBlock;
+    if (FAILED(InitBlock(m_PreferredBlockSize, id, &pBlock)))
+        return false;
+
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (needsBlock())
+        {
+            AddEmptyBlock(pBlock);
+            return true;
+        }
+    }
+
+    // A foreground allocation or a smaller spare limit may have overtaken us.
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlock);
+    return false;
+}
+
 void BlockVector::Remove(NormalBlock* pBlock)
 {
     for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
@@ -8952,12 +9119,14 @@ HRESULT BlockVector::AllocatePage(
         return E_OUTOFMEMORY;
     }
 
-        UINT64 freeMemory = UINT64_MAX;
-    {
+    const bool deferBudget = m_ExplicitBlockSize && m_Pool != NULL &&
+        (m_Pool->GetDesc().Flags & POOL_FLAG_DEFER_BUDGET_QUERY) != 0;
+    const auto availableBudget = [&] {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
-        freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
-    }
+        return (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
+    };
+    UINT64 freeMemory = deferBudget ? UINT64_MAX : availableBudget();
 
     const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
 
@@ -8966,30 +9135,15 @@ HRESULT BlockVector::AllocatePage(
         (m_Blocks.size() < m_MaxBlockCount);
 
     // 1. Search existing allocations
-    {
-        // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
-        for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
-        {
-            NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
-            D3D12MA_ASSERT(pCurrBlock);
-            HRESULT hr = AllocateFromBlock(
-                pCurrBlock,
-                size,
-                alignment,
-                allocDesc.Flags,
-                allocDesc.pPrivateData,
-                allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK,
-                pAllocation);
-            if (SUCCEEDED(hr))
-            {
-                return hr;
-            }
-        }
-    }
+    if (SUCCEEDED(AllocateExisting(size, alignment, allocDesc, pAllocation)))
+        return S_OK;
 
     // 2. Try to create new block.
     if (canCreateNewBlock)
     {
+        if (deferBudget && !canExceedFreeMemory)
+            freeMemory = availableBudget();
+
         // Calculate optimal size for new block.
         UINT64 newBlockSize = m_PreferredBlockSize;
         UINT newBlockSizeShift = 0;
@@ -9067,6 +9221,25 @@ HRESULT BlockVector::AllocatePage(
     return E_OUTOFMEMORY;
 }
 
+HRESULT BlockVector::AllocateExisting(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    Allocation** pAllocation)
+{
+    // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
+    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+    {
+        NormalBlock* const block = m_Blocks[blockIndex];
+        D3D12MA_ASSERT(block);
+        const HRESULT hr = AllocateFromBlock(block, size, alignment, allocDesc.Flags, allocDesc.pPrivateData,
+            allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK, pAllocation);
+        if (SUCCEEDED(hr))
+            return hr;
+    }
+    return E_OUTOFMEMORY;
+}
+
 HRESULT BlockVector::AllocateFromBlock(
     NormalBlock* pBlock,
     UINT64 size,
@@ -9077,17 +9250,22 @@ HRESULT BlockVector::AllocateFromBlock(
     Allocation** pAllocation)
 {
     alignment = D3D12MA_MAX(alignment, m_MinAllocationAlignment);
+    const bool upperAddress = (allocFlags & ALLOCATION_FLAG_UPPER_ADDRESS) != 0;
+    if (m_CacheBlockMiss && pBlock->m_FailedRequest.Matches(size, alignment, strategy, upperAddress))
+        return E_OUTOFMEMORY;
 
     AllocationRequest currRequest = {};
     if (pBlock->m_pMetadata->CreateAllocationRequest(
         size,
         alignment,
-        allocFlags & ALLOCATION_FLAG_UPPER_ADDRESS,
+        upperAddress,
         strategy,
         &currRequest))
     {
         return CommitAllocationRequest(currRequest, pBlock, size, alignment, pPrivateData, pAllocation);
     }
+    if (m_CacheBlockMiss)
+        pBlock->m_FailedRequest = { size, alignment, strategy, upperAddress };
     return E_OUTOFMEMORY;
 }
 
@@ -9105,6 +9283,8 @@ HRESULT BlockVector::CommitAllocationRequest(
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
+    if (m_CacheBlockMiss)
+        pBlock->m_FailedRequest.size = 0;
 
     (*pAllocation)->InitPlaced(allocRequest.allocHandle, pBlock);
     (*pAllocation)->SetPrivateData(pPrivateData);
@@ -9119,13 +9299,26 @@ HRESULT BlockVector::CreateBlock(
     UINT64 blockSize,
     size_t* pNewBlockIndex)
 {
+    NormalBlock* pBlock;
+    const HRESULT hr = InitBlock(blockSize, m_NextBlockId++, &pBlock);
+    if (SUCCEEDED(hr))
+    {
+        AddEmptyBlock(pBlock);
+        if (pNewBlockIndex != NULL)
+            *pNewBlockIndex = m_Blocks.size() - 1;
+    }
+    return hr;
+}
+
+HRESULT BlockVector::InitBlock(UINT64 blockSize, UINT id, NormalBlock** ppBlock)
+{
     NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
         m_hAllocator,
         this,
         m_HeapProps,
         m_HeapFlags,
         blockSize,
-        m_NextBlockId++);
+        id);
     HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
     if (FAILED(hr))
     {
@@ -9134,15 +9327,14 @@ HRESULT BlockVector::CreateBlock(
     }
 
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
-
-    m_Blocks.push_back(pBlock);
-    ++m_EmptyBlockCount; // larp: a new block is empty until the allocation that asked for it lands.
-    if (pNewBlockIndex != NULL)
-    {
-        *pNewBlockIndex = m_Blocks.size() - 1;
-    }
-
+    *ppBlock = pBlock;
     return hr;
+}
+
+void BlockVector::AddEmptyBlock(NormalBlock* pBlock)
+{
+    m_Blocks.push_back(pBlock);
+    ++m_EmptyBlockCount;
 }
 #endif // _D3D12MA_BLOCK_VECTOR_FUNCTIONS
 
@@ -10218,6 +10410,11 @@ size_t Pool::GetEmptyBlockCount()
     return m_Pimpl->GetBlockVector()->GetEmptyBlockCount();
 }
 
+bool Pool::PrewarmEmptyBlock(size_t TargetEmpty)
+{
+    return !m_Pimpl->AlwaysCommitted() && m_Pimpl->GetBlockVector()->PrewarmEmptyBlock(TargetEmpty);
+}
+
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)
 {
     D3D12MA_ASSERT(pDesc && ppContext);
@@ -10540,6 +10737,12 @@ void Allocator::GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget)
     }
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetBudget(pLocalBudget, pNonLocalBudget);
+}
+
+void Allocator::GetLocalStatistics(Statistics* pStats) const
+{
+    D3D12MA_ASSERT(pStats);
+    m_Pimpl->GetLocalStatistics(*pStats);
 }
 
 void Allocator::CalculateStatistics(TotalStatistics* pStats)

@@ -8,6 +8,8 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
+pub(crate) mod prepared;
+
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -17,7 +19,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 /// 256 cacheline-aligned stripe locks (up from 64) to cut cross-thread
-/// `MadeStripe` mutex contention across RAGE's parallel descriptor writers.
+/// `MadeStripe` mutex contention across the title's parallel descriptor writers.
 const MADE_STRIPES: usize = 256;
 
 #[repr(align(64))]
@@ -62,6 +64,9 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 }
 
 pub(crate) struct HostHeap {
+    /// The refresh owner publishes this under HEAP_REFRESH. Only a recorder
+    /// of this same heap and stamp may overlap its command recording.
+    pub(crate) refresh_claim: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
@@ -80,12 +85,17 @@ pub(crate) struct HostHeap {
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
-    /// The record (view index and generation) each slot was last made from
-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
-    /// so all 8 recording threads do not serialize on one global mutex.
+    /// This heap reserves a fixed 64 KiB CBV per tile in the fed buffer.
+    tiles: bool,
+    /// The fallback stripes also cover unfitted title records.
     made_locks: Box<[MadeStripe]>,
+    /// One mutex per fitted title slot when grouping work on the recycler.
+    /// Then a group of 16 can only stall makers of those exact slots.
+    slot_locks: Box<[Mutex<()>]>,
+    /// The record (view index and generation) each slot was last made from
+    /// ([`HostHeap::make_from`]). Protected by `made_lock(index)`.
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
+    /// Per-slot null descriptor kind (protected by `made_lock(index)`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
@@ -111,24 +121,98 @@ pub(crate) struct HostHeap {
     /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
-    /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
-    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    /// owned mapping ([`Shifts`]). Every slot of the heap lies below that count.
+    shifts: Option<(u64, std::sync::Arc<Shifts>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Mutex<std::collections::BTreeSet<u32>>,
-    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
-    /// views skip locking `buffers` and `changed`.
+    /// One bit per title slot. With `buffer_membership_bits` this is the
+    /// sole index and `changed` serializes membership changes and full scans.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<BufferChanges>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+}
+
+// Keep a word per occupied group of 64 slots so clustered writes and
+// overwrites need no per-slot hash allocation. The indices are exact.
+enum BufferChanges {
+    Set(std::collections::HashSet<u32>),
+    Bits { pending: SlotBits, spare: Option<SlotBits> },
+}
+
+struct SlotBits {
+    words: Vec<u64>,
+    active: Vec<usize>,
+}
+
+impl SlotBits {
+    fn new(count: u32) -> Self {
+        Self { words: vec![0; (count as usize).div_ceil(64)], active: Vec::new() }
+    }
+}
+
+fn changed_slots_bits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_BUFFER_CHANGED_SLOTS_BITS").is_some_and(|value| value == "1"))
+}
+
+impl BufferChanges {
+    fn new(count: u32) -> Self {
+        if changed_slots_bits() {
+            Self::Bits { pending: SlotBits::new(count), spare: Some(SlotBits::new(count)) }
+        } else {
+            Self::Set(Default::default())
+        }
+    }
+
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Self::Set(set) => { set.insert(slot); }
+            Self::Bits { pending: SlotBits { words, active }, .. } => {
+                let word = slot as usize / 64;
+                if words[word] == 0 {
+                    active.push(word);
+                }
+                words[word] |= 1u64 << (slot % 64);
+            }
+        }
+    }
+
+    fn snapshot(&self, out: &mut Vec<u32>, limit: usize) {
+        match self {
+            Self::Set(set) => out.extend(set.iter().copied().take(limit)),
+            Self::Bits { pending: SlotBits { words, active }, .. } => {
+                out.extend(active.iter().flat_map(|&word| Self::slots(word, words[word])).take(limit));
+            }
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn contains(&self, slot: u32) -> bool {
+        match self {
+            Self::Set(set) => set.contains(&slot),
+            Self::Bits { pending, .. } => pending.words[slot as usize / 64] & (1u64 << (slot % 64)) != 0,
+        }
+    }
+
+    fn slots(word: usize, mut bits: u64) -> impl Iterator<Item = u32> {
+        std::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let bit = bits.trailing_zeros();
+            bits &= bits - 1;
+            Some((word * 64) as u32 + bit)
+        })
+    }
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -146,10 +230,21 @@ pub(crate) enum By {
     Write,
     /// A draw that reads the slot through a table, or a pass for one.
     Draw,
+    /// The heap pass that also resolves this slot's copy and watch.
+    HeapPass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
+    /// A freed slot about to be published to the title's pool.
+    Return,
 }
+
+struct ReturnNull {
+    _heap: ID3D12DescriptorHeap,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+static RETURN_NULL: std::sync::OnceLock<Option<ReturnNull>> = std::sync::OnceLock::new();
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
 /// placed in memory, or a texture object.
@@ -187,6 +282,24 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 #[inline(always)]
 const fn hostheap_note_buffer_fast_opt_enabled() -> bool {
     true
+}
+
+#[inline]
+fn buffer_membership_bits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| std::env::var_os("LARP_BUFFER_MEMBERSHIP_BITS").is_some_and(|v| v == "1"))
+}
+
+// Only consume when the pass tracks the entry of the exact record
+// mirrored under the slot stripe. Diagnostics retain every notification.
+#[inline]
+fn consume_heap_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics") && *ON.get_or_init(|| {
+        std::env::var_os("LARP_HEAP_CONSUME_SLOT").is_some_and(|v| v == "1")
+            && std::env::var_os("LARP_HEAP_MIRROR_ENTRY").is_none_or(|v| v == "1")
+    })
 }
 
 /// lock-free `Acquire`/`Release` fast-path in `HostHeap::make_from`
@@ -291,6 +404,16 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// [`STAGED`]) fits, and the last slot is the null slot every view index at
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
+
+/// Offline guess only. The actual probe is always authoritative.
+pub(crate) fn portable_nvidia_profile() -> larp_shader::emit::TranslationProfile {
+    larp_shader::emit::TranslationProfile {
+        nvidia: true,
+        wave32: true,
+        view_heap_limit: PORTABLE_VIEWS - 1,
+        view_title_limit: title_end(PORTABLE_VIEWS),
+    }
+}
 
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
@@ -520,7 +643,7 @@ impl HostHeap {
         };
         let strides = table("element strides by view heap slot");
         let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -531,8 +654,17 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let tiles =
+            !sampler && larp_shader::emit::table_cbv_uldc() && dynamic_base == larp_shader::emit::heap_view_slot();
+        let fixed = if tiles {
+            larp_shader::emit::constants_tile_slot() - dynamic_base + larp_shader::emit::CONSTANTS_TILES
+        } else if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() {
+            2
+        } else {
+            1
+        };
         let h = HostHeap {
+            refresh_claim: std::sync::atomic::AtomicU64::new(0),
             heap,
             cpu,
             gpu,
@@ -542,7 +674,15 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
+            tiles,
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            slot_locks: if !sampler && !cfg!(feature = "diagnostics")
+                && std::env::var_os("LARP_SLOTFREE_ISOLATED").is_none_or(|v| v == "1")
+            {
+                (0..count).map(|_| Mutex::new(())).collect()
+            } else {
+                Box::default()
+            },
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -569,7 +709,7 @@ impl HostHeap {
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            changed: Mutex::default(),
+            changed: Mutex::new(BufferChanges::new(count)),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -585,7 +725,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
-            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+            let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
@@ -600,6 +740,22 @@ impl HostHeap {
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
+        if !self.sampler && std::env::var_os("LARP_SLOTFREE_COPY_NULL").is_some_and(|value| value == "1") {
+            let _ = RETURN_NULL.get_or_init(|| {
+                // SAFETY: creates a CPU-only heap on the process's D3D12 device.
+                let source: ID3D12DescriptorHeap = unsafe {
+                    host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                }.ok()?;
+                // SAFETY: this heap owns one descriptor at its start.
+                let at = unsafe { source.GetCPUDescriptorHandleForHeapStart() };
+                null_view(at);
+                Some(ReturnNull { _heap: source, at })
+            });
+        }
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
@@ -1113,6 +1269,32 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
+        if self.tiles {
+            let host = host()?;
+            let tile_count = larp_shader::emit::CONSTANTS_TILES;
+            let shift = larp_shader::emit::CONSTANTS_TILE_SHIFT;
+            // SAFETY: the fed buffer is live for the lifetime of the heap view.
+            let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
+            // Shader guards use the descriptor's row bounds. A partial last
+            // tile needs the same physical padding a raw 16-byte row has.
+            if len > width || !len.is_multiple_of(256) || !gpu.is_multiple_of(256) {
+                range[0].store(u64::MAX, Release);
+                return None;
+            }
+            let _zone = larp_tracy::zone!("heap view: create constant buffer tiles");
+            for t in 0..tile_count {
+                let at = u64::from(t) << shift;
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu + at,
+                    SizeInBytes: (len.saturating_sub(at).min(1 << 16)) as u32,
+                };
+                let view = (desc.SizeInBytes != 0).then_some(&raw const desc);
+                // SAFETY: non-null views are aligned, inside the backed range, and use their reserved slots.
+                unsafe {
+                    host.device.CreateConstantBufferView(view, self.cpu(larp_shader::emit::constants_tile_slot() + t));
+                }
+            }
+        }
         self.raw_at(self.dynamic_base, &buffer, 0, len);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
@@ -1145,12 +1327,25 @@ impl HostHeap {
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.1)
+        self.shifts.as_ref().map(|s| s.0)
+    }
+
+    /// Same value as the shader's listed_shift. The stage reads the
+    /// adapted table only after making its views. Each chosen slot is
+    /// either null, owned by the list, or held by stage::Live, so its
+    /// descriptor and shift cannot be replaced before execution.
+    pub(crate) fn listed_shift(&self, word: u32) -> Option<u32> {
+        if word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+            return Some(word << 4);
+        }
+        let slot = word.min(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        let held = self.shifts.as_ref()?.1.held.get(slot as usize)?;
+        Some(u32::from(held.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.0)
+        self.shifts.as_ref().map(|s| &s.1.buffer)
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1158,12 +1353,18 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+        write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    #[inline]
+    fn made_lock(&self, index: u32) -> &Mutex<()> {
+        self.slot_locks.get(index as usize)
+            .unwrap_or_else(|| &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0)
     }
 
     /// Makes host slot `index` (title slot `handle`) null again if it shows
@@ -1182,8 +1383,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-            .0
+        let _stripe = self.made_lock(index)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
@@ -1203,6 +1403,139 @@ impl HostHeap {
             crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
         }
         self.unmake(index);
+        true
+    }
+
+    /// Synchronous By::Return for a group with detached texture holds.
+    /// Some(mask) includes the mirrors that end those holds in this pass.
+    /// Keep every maker out until the descriptors, references,
+    /// shifts, strides, membership and texture registry are consistent again.
+    /// A miss falls back to individual mirrors before anything is changed.
+    pub(super) fn return_finished(&self, slots: &[u64], indices: &[u32], held: Option<u16>) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        const N: usize = super::RETURN_GROUP;
+        if self.sampler || !crate::perf_flags::opt_view_mirror() {
+            return false;
+        }
+        let isolated = !self.slot_locks.is_empty();
+        let mut locks = [const { None }; N];
+        let mut seen = [0u64; MADE_STRIPES.div_ceil(64)];
+        let mut clear = [0u32; N];
+        let mut forgotten = [0u64; N];
+        let mut deferred = [0u64; N];
+        let mut deferred_count = 0;
+        let mut has_buffers = false;
+        let mut count = 0;
+        for (i, (&handle, &index)) in slots.iter().zip(indices).enumerate() {
+            if index >= self.count {
+                return false;
+            }
+            let k = index as usize;
+            let stripe = k & (MADE_STRIPES - 1);
+            let word = &mut seen[stripe / 64];
+            let bit = 1u64 << (stripe % 64);
+            if isolated || *word & bit == 0 {
+                // Never wait for a second maker lock while holding another.
+                // With exact locks, a duplicate also fails here.
+                let Ok(guard) = self.made_lock(index).try_lock() else { return false };
+                locks[i] = Some(guard);
+                *word |= bit;
+            } else if indices[..i].contains(&index) {
+                return false;
+            }
+            if !super::still_freed(handle) {
+                return false;
+            }
+            // kept_has is set/cleared by keep under this same maker stripe.
+            // Dynamic and list-owned slots cannot enter this path.
+            let buffer = self.is_buffer_slot(index);
+            if buffer || held.unwrap_or(0) & (1 << i) != 0
+                || self.kept_has[k / 64].load(Acquire) & (1 << (k % 64)) != 0
+                || self.has_stride(index)
+            {
+                // made == 0 includes deferred buffers, whose membership
+                // must survive for the next heap pass. As in make_from,
+                // a non-draw mirror of this slot only ends a hold.
+                if self.made[k].load(Relaxed) == 0 {
+                    deferred[deferred_count] = handle;
+                    deferred_count += 1;
+                    continue;
+                }
+                has_buffers |= buffer;
+                clear[count] = index;
+                forgotten[count] = handle;
+                count += 1;
+            }
+        }
+        for &handle in &deferred[..deferred_count] {
+            crate::texevents::not_held(handle);
+        }
+        let clear = &clear[..count];
+        if clear.is_empty() {
+            return true;
+        }
+        for &index in clear {
+            self.made[index as usize].store(0, Relaxed);
+            self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, Relaxed);
+        }
+        // Dimension 0 selects null_view_desc, exactly make_null_inner's
+        // default SRV. Issue the writes before any resource can retire.
+        null_placed_srvs(clear.iter().map(|&i| (self.cpu(i), 0, 0)));
+        for &index in clear {
+            self.set_shift(index, 0);
+            if let Some(stride) = self.strides_held.get(index as usize)
+                && stride.load(Relaxed) != 0
+                && let Some((_, _, data)) = &self.strides
+            {
+                stride.store(0, Relaxed);
+                // SAFETY: as for note_buffer. The shadow ends at the smaller
+                // of the mapped table and the title slot count.
+                unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+            }
+        }
+        // Keep the references alive through all the descriptor writes. One
+        // submission stamp after releasing these locks covers every reader
+        // that individual retirements would cover, including a racing send.
+        let mut retired = [const { None }; N];
+        let mut owned = 0;
+        if isolated || held.is_some() {
+            for &index in clear {
+                if let Some(old) = self.replace_kept(index, None) {
+                    retired[owned] = Some(old);
+                    owned += 1;
+                }
+            }
+        } else {
+            for &index in clear {
+                self.keep(index, None);
+            }
+        }
+        // Only a maker of these slots can change their membership.
+        // Groups containing only textures need neither buffer lock.
+        if has_buffers {
+            let bits = buffer_membership_bits();
+            let mut buffers = (!bits).then(|| self.buffers.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            for &index in clear {
+                let word = &self.is_buffer[index as usize / 64];
+                let mask = 1u64 << (index & 63);
+                let before = word.load(Relaxed);
+                if before & mask != 0 {
+                    // Membership writers share changed in bits mode, buffers
+                    // otherwise. Other stripes can update this same word.
+                    word.store(before & !mask, Relaxed);
+                    if let Some(buffers) = &mut buffers {
+                        buffers.remove(&index);
+                    }
+                    changed.insert(index);
+                }
+            }
+        }
+        crate::texevents::returned_nulls(&forgotten[..count]);
+        drop(locks);
+        if owned != 0 {
+            crate::host::retire_descriptor_references(retired, owned);
+        }
         true
     }
 
@@ -1233,7 +1566,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = self.made_lock(index);
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1272,9 +1605,21 @@ impl HostHeap {
     }
 
     /// The title slots that hold buffer views.
-    pub(crate) fn buffer_slots(&self) -> Vec<u32> {
+    pub(crate) fn buffer_slots_into(&self, out: &mut Vec<u32>) {
+        if buffer_membership_bits() {
+            // Rare initial or overflow sweep. Snapshot under the same lock
+            // as insert/remove, then expand the sorted indices unlocked.
+            let words: Vec<_> = {
+                let _guard = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+                self.is_buffer.iter().map(|w| w.load(std::sync::atomic::Ordering::Relaxed)).collect()
+            };
+            for (word, bits) in words.into_iter().enumerate() {
+                out.extend(BufferChanges::slots(word, bits));
+            }
+            return;
+        }
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        out.extend(buffers.iter().copied());
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
@@ -1293,16 +1638,45 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
-    pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+    pub(crate) fn buffer_changes_into(&self, out: &mut Vec<u32>) {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        match &mut *changed {
+            BufferChanges::Set(set) => {
+                let set = std::mem::take(set);
+                drop(changed);
+                out.extend(set);
+            }
+            BufferChanges::Bits { pending, spare } => {
+                if pending.active.is_empty() {
+                    return;
+                }
+                // Producers write into a separate bitmap as the heap
+                // pass drains this one.
+                let empty = spare.take().unwrap_or_else(|| SlotBits::new(self.count));
+                let mut batch = std::mem::replace(pending, empty);
+                drop(changed);
+                for word in batch.active.drain(..) {
+                    out.extend(BufferChanges::slots(word, std::mem::take(&mut batch.words[word])));
+                }
+                let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+                let BufferChanges::Bits { spare, .. } = &mut *changed else { unreachable!() };
+                *spare = Some(batch);
+            }
+        }
+    }
+
+    /// Copy pending slots without consuming the foreground pass's journal.
+    pub(crate) fn buffer_changes_snapshot(&self, out: &mut Vec<u32>) {
+        const MAX_SLOTS: usize = 512;
+        let changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+        changed.snapshot(out, MAX_SLOTS);
     }
 
     /// Whether title slot `index` is among those the next
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(index)
     }
 
     /// The title gave title slot `index` back to its view pool
@@ -1313,6 +1687,14 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        if buffer_membership_bits() {
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_buffer_slot(index) {
+                FREED_SLOTS[1].fetch_add(1, Relaxed);
+                changed.insert(index);
+            }
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1322,9 +1704,11 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    /// Returns true when the pass itself will consume this update. The
+    /// caller must still journal a failed making for the next pass.
+    fn note_buffer(&self, index: u32, view: Option<&View>, by: By) -> bool {
         if self.sampler {
-            return;
+            return false;
         }
         let note_fast = hostheap_note_buffer_fast_opt_enabled();
         // Counted: slots written with a placed texture view, and with a
@@ -1353,7 +1737,13 @@ impl HostHeap {
             let write_wc = if opt
                 && let Some(held) = self.strides_held.get(index as usize)
             {
-                held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+                // The slot stripe serializes stride changes. Avoid an
+                // atomic write on a repeated stride, especially on zeros.
+                if buffer_membership_bits() && held.load(std::sync::atomic::Ordering::Relaxed) == stride_val {
+                    false
+                } else {
+                    held.swap(stride_val, std::sync::atomic::Ordering::Relaxed) != stride_val
+                }
             } else {
                 true
             };
@@ -1370,14 +1760,35 @@ impl HostHeap {
             .get(word)
             .map(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0);
         if opt && stride.is_none() && bit_set == Some(false) {
-            return;
+            return false;
         }
         if note_fast && opt && stride.is_some() && bit_set == Some(true) {
+            // The pass already owns the slot and resolves the same record
+            // immediately after mirroring. Never clear an existing bit:
+            // a racing write or release still needs a subsequent look.
+            if by == By::HeapPass && consume_heap_slot() {
+                return true;
+            }
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(index);
-            return;
+            return false;
+        }
+        if buffer_membership_bits() {
+            // All updates to a word hold this lock. Independent slot
+            // readers use the atomic bits without touching the journal.
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            let w = &self.is_buffer[word];
+            let bits = w.load(std::sync::atomic::Ordering::Relaxed);
+            if stride.is_some() {
+                w.store(bits | bit, std::sync::atomic::Ordering::Relaxed);
+                changed.insert(index);
+            } else if bits & bit != 0 {
+                w.store(bits & !bit, std::sync::atomic::Ordering::Relaxed);
+                changed.insert(index);
+            }
+            return false;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -1398,6 +1809,7 @@ impl HostHeap {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(index);
         }
+        false
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -1450,17 +1862,31 @@ impl HostHeap {
         }
     }
 
-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    pub(crate) fn make_null(&self, index: u32) {
+    fn make_null_inner(&self, index: u32, returning: bool) {
+        let trace = returning && crate::slotfree::trace_publish();
         if self.sampler {
             self.null_sampler(index);
+        } else if returning
+            && let Some(Some(source)) = RETURN_NULL.get()
+            && let Some(host) = host()
+        {
+            let at = self.cpu(index);
+            let _zone = trace.then(|| larp_tracy::zone!("slotfree: copy prebuilt null descriptor"));
+            // SAFETY: the source is a live CPU-only heap of the same type as
+            // the destination, and the caller serializes writes to this slot.
+            unsafe {
+                host.device.CopyDescriptorsSimple(1, at, source.at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            crate::shows::wrote(at, None, "null");
         } else {
+            let _zone = trace.then(|| larp_tracy::zone!("slotfree: create null descriptor"));
             null_view(self.cpu(index));
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
         if !self.held_by_lists(index) {
+            let _zone = trace.then(|| larp_tracy::zone!("slotfree: retire descriptor resource"));
             self.keep(index, None);
         }
     }
@@ -1511,7 +1937,17 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if let Some(old) = self.replace_kept(index, resource) {
+            crate::host::retire_descriptor_resource(old);
+        }
+    }
+
+    /// The caller must retire the displaced reference after all submissions
+    /// that may still read it. The slot's maker serializes the replacement.
+    #[inline]
+    fn replace_kept(&self, index: u32, resource: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
         use std::sync::atomic::Ordering::{Acquire, Release};
+        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -1521,28 +1957,31 @@ impl HostHeap {
         if resource.is_none()
             && self.kept_has.get(w).is_some_and(|word| word.load(Acquire) & bit == 0)
         {
-            return;
+            return None;
         }
-        if let Some(slot) = self.kept.get(index as usize) {
-            let has = resource.is_some();
-            let old = {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                let old = std::mem::replace(&mut *guard, resource);
-                if let Some(word) = self.kept_has.get(w) {
-                    if has {
-                        word.fetch_or(bit, Release);
-                    } else {
-                        word.fetch_and(!bit, Release);
-                    }
-                }
-                old
-            };
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = old {
-                crate::host::retire(old);
+        let slot = self.kept.get(index as usize)?;
+        let has = resource.is_some();
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        static SAME_RESOURCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let (Some(before), Some(after)) = (&*guard, &resource)
+            && *SAME_RESOURCE.get_or_init(|| {
+                std::env::var_os("LARP_DESCRIPTOR_KEEP_SAME_RESOURCE").is_some_and(|value| value == "1")
+            })
+            && before.as_raw() == after.as_raw()
+        {
+            // The descriptor may have a new view of the same
+            // allocation. The slot already owns its reference.
+            return None;
+        }
+        let old = std::mem::replace(&mut *guard, resource);
+        if let Some(word) = self.kept_has.get(w) {
+            if has {
+                word.fetch_or(bit, Release);
+            } else {
+                word.fetch_and(!bit, Release);
             }
         }
+        old
     }
 
     /// Slot `index` now views `resource`. A slot that held it already is
@@ -1567,7 +2006,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_descriptor_resource(old);
             }
         }
     }
@@ -1576,8 +2015,16 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        let Some(made) = self.raw_held(index, buffer, offset, len) else { return false };
+        self.keep_shown(index, buffer);
+        made
+    }
+
+    /// As raw_at, with the buffer held by the caller. A refused write
+    /// leaves the slot unsuitable for reuse.
+    pub(crate) fn raw_held(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<bool> {
+        let host = host()?;
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1592,9 +2039,9 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        let made = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        Some(made)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1688,7 +2135,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, None, false);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1702,7 +2149,23 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None, false).map(|(view, _)| view)
+    }
+
+    /// The event drain needs only the side effects of mirroring a slot.
+    pub(crate) fn mirror_drained(&self, index: u32, handle: u64) {
+        let _ = self.make_from(index, handle, By::Drain, false, None, true);
+    }
+
+    /// Reconcile a draw slot and identify the title record used for it.
+    /// With `deferred`, leave changed textures to the foreground pass.
+    pub(crate) fn mirror_heap_view(
+        &self,
+        index: u32,
+        handle: u64,
+        deferred: Option<&mut bool>,
+    ) -> Option<(View, u64)> {
+        self.make_from(index, handle, By::HeapPass, false, deferred, false)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1720,9 +2183,19 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        deferred: Option<&mut bool>,
+        skip_decode: bool,
+    ) -> Option<(View, u64)> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let returning = by == By::Return;
+        let by = if returning { By::Drain } else { by };
+        let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -1758,14 +2231,14 @@ impl HostHeap {
                     {
                         #[cfg(feature = "diagnostics")]
                         drawstat::add(drawstat::LOOKED, 1);
-                        return Some(view);
+                        return Some((view, key));
                     }
                 }
             }
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = self.made_lock(index);
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = crate::lock_zoned!(stripe, "lock wait: a view slot's making");
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -1785,7 +2258,25 @@ impl HostHeap {
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if skip_decode && tag == VIEW_TAG && prev_made == key
+            && matches!(generation >> super::KIND_SHIFT, super::PLACED | super::MIP)
+        {
+            // Inline placed views have permanent shape entries. The
+            // existing made key already proves this record decoded.
+            crate::texevents::record_as_made(handle);
+            return None;
+        }
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Some(deferred) = deferred
+            && prev_made != key
+            && view.as_ref().is_some_and(|view| match view {
+                View::Placed(_, resource, _) => resource[0] != 1,
+                _ => !view.is_buffer(),
+            })
+        {
+            *deferred = true;
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -1794,7 +2285,7 @@ impl HostHeap {
         // the slot.
         let current = if view.is_some() { key } else { 0 };
         if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
-            return view;
+            return view.map(|view| (view, key));
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -1878,12 +2369,12 @@ impl HostHeap {
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                self.make_null(index);
-                self.note_buffer(index, None);
+                self.make_null_inner(index, returning);
+                self.note_buffer(index, None, by);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, by);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -1908,7 +2399,16 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                static SAME_SRV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let made = if by == By::Drain && !returning && prev_made != REMADE_AWAY
+                    && !cfg!(feature = "diagnostics")
+                    && *SAME_SRV.get_or_init(|| std::env::var_os("LARP_REUSE_NATIVE_SRV").is_some_and(|v| v == "1"))
+                {
+                    prev_made
+                } else {
+                    0
+                };
+                match crate::texevents::hold(handle, key, &view, for_draw, by == By::Drain, made) {
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -1919,7 +2419,17 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Some(view);
+                        return Some((view, key));
+                    }
+                    crate::texevents::Hold::Make(Some(m), found) if m.same_native => {
+                        // The stripe still protects the published descriptor,
+                        // its zero shift and its resource reference. The hold
+                        // decision and registry publication happened as usual.
+                        let _zone = larp_tracy::zone!("views: retain identical native SRV");
+                        let _ = found.take();
+                        crate::texevents::slot_made(m);
+                        self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                        return Some((view, key));
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -1936,7 +2446,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            let consumed = self.note_buffer(index, Some(&view), by);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2026,6 +2536,9 @@ impl HostHeap {
             } else {
                 make(&view, self.cpu(index))
             };
+            if consumed && !matches!(&kept, Some((Some(_), _))) {
+                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            }
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
@@ -2065,7 +2578,7 @@ impl HostHeap {
                 self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
             }
         }
-        Some(view)
+        Some((view, key))
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -2083,8 +2596,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-            .0
+        let _stripe = self.made_lock(index)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
@@ -2124,8 +2636,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-                .0
+            let _stripe = self.made_lock(index)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.made
@@ -2175,8 +2686,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-                .0
+            let _stripe = self.made_lock(index)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.made
@@ -2470,11 +2980,13 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
 pub(crate) struct Shifts {
+    /// Keeps the mapped pointer alive in every clone held by the staging region.
+    buffer: ID3D12Resource,
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
-// SAFETY: the mapping stands for the run; a slot's dword has one writer at a
+// SAFETY: this owns the mapped resource; a slot's dword has one writer at a
 // time ([`write_shift`]).
 unsafe impl Send for Shifts {}
 // SAFETY: as above.
@@ -2487,9 +2999,9 @@ static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 
 impl Shifts {
     /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(card: *mut u32) -> Self {
+    fn new(buffer: ID3D12Resource, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { buffer, card, held }
     }
 }
 
@@ -3000,6 +3512,32 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
         }
         _ => Err(NotFed::Outside),
     }
+}
+
+/// The exact zero-shift raw descriptor buffer_srv_on would create for
+/// a placed fed SRV. Other views, clipping, non-buffer dimensions and off-grid
+/// buffers still need the ordinary conversion. The fed copy lives for the run.
+pub(crate) fn fed_raw_view(view: &View) -> Option<(&'static std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)> {
+    let View::Placed(false, resource, desc) = view else { return None };
+    if resource[0] != 1 || desc[1] != D3D12_SRV_DIMENSION_BUFFER.0 as u32 || desc[6] == 0 {
+        return None;
+    }
+    let (address, len) = fed_bytes(resource, desc).ok()?;
+    let len = u64::from(len);
+    let copy = crate::heapfeed::copy_holding(address, len)?;
+    let offset = copy.offset_in(address)?;
+    if !offset.is_multiple_of(16) || !len.is_multiple_of(4)
+        || offset.checked_add(len)? > copy.host_shape().0
+    {
+        return None;
+    }
+    // For a valid raw view FirstElement counts dwords, while structured
+    // views count elements of StructureByteStride, exactly as in fed_bytes.
+    // Reject malformed raw descriptors where those interpretations disagree.
+    if desc[7] != 0 && crate::resource::pc_format(desc[0]) != DXGI_FORMAT_UNKNOWN.0 as u32 {
+        return None;
+    }
+    Some((copy, address, offset, len))
 }
 
 /// [`buffer_srv`] on `shadow`, the copy of the title buffer `[address,
@@ -3882,31 +4420,135 @@ fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
-    let mut desc = srv_desc(&words);
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cached = !cfg!(feature = "diagnostics") && *CACHE.get_or_init(|| {
+        std::env::var_os("LARP_CACHE_STREAMED_SRVS").is_some_and(|value| value == "1")
+    });
+    let written = prepared::write(&host.device, &hosted, &words, at) || cached && STREAMED_SRVS.try_with(|cache| {
+        cache.try_borrow_mut().ok().is_some_and(|mut cache| {
+            cache.write(&host.device, &hosted, texture, &words, at)
+        })
+    }).unwrap_or(false);
+    if !written {
+        let Some(desc) = streamed_srv_desc(&hosted, texture, &words) else {
+            #[cfg(feature = "diagnostics")]
+            crate::nullviews::made(crate::nullviews::REFUSED);
+            return None;
+        };
+        // SAFETY: a live texture and a slot of our heap.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
+    crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
+    Some((Some(texture.clone()), hosted))
+}
+
+fn streamed_srv_desc(
+    hosted: &crate::texevents::Hosted,
+    texture: &ID3D12Resource,
+    words: &[u32; 10],
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let mut desc = srv_desc(words);
     let ok = if crate::host::etw_nv_kern_opt_enabled() {
-        // SAFETY: a live resource.
-        let res_desc = unsafe { texture.GetDesc() };
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cached = *CACHED.get_or_init(|| {
+            std::env::var_os("LARP_STREAMED_VIEW_NATIVE_DESC").is_some_and(|value| value == "1")
+        });
+        let queried;
+        let res_desc = if let Some(desc) = cached.then(|| hosted.made_desc()).flatten() {
+            desc
+        } else {
+            // SAFETY: a live resource.
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let _zone = TRACE.get_or_init(|| {
+                std::env::var_os("LARP_TRACE_STREAMED_VIEW_DESC").is_some_and(|value| value == "1")
+            }).then(|| larp_tracy::zone!("views: query the streamed texture description"));
+            queried = unsafe { texture.GetDesc() };
+            &queried
+        };
         fits_meta(
             res_desc.Flags.0 as u32,
             res_desc.Format.0 as u32,
             Some(&mut desc.Format),
             false,
             &[],
-        ) && in_texture_with_desc(&res_desc, &view_words(&desc), 4, false)
+        ) && in_texture_with_desc(res_desc, &view_words(&desc), 4, false)
     } else {
         fits(texture, Some(&mut desc.Format), false, &[]) && in_texture(texture, &view_words(&desc), 4, false)
     };
-    if !ok {
-        #[cfg(feature = "diagnostics")]
-        crate::nullviews::made(crate::nullviews::REFUSED);
-        return None;
+    ok.then_some(desc)
+}
+
+const STREAMED_SRV_CACHE_SIZE: usize = 256;
+
+struct StreamedSrvEntry {
+    // Keeps the allocation identity unique without retaining GPU memory.
+    hosted: std::sync::Weak<crate::texevents::Hosted>,
+    words: [u32; 10],
+    ready: bool,
+}
+
+#[derive(Default)]
+struct StreamedSrvCache {
+    entries: Vec<Option<StreamedSrvEntry>>,
+    source: std::sync::OnceLock<Option<(ID3D12DescriptorHeap, usize, usize)>>,
+}
+
+thread_local! {
+    static STREAMED_SRVS: std::cell::RefCell<StreamedSrvCache> = Default::default();
+}
+
+impl StreamedSrvCache {
+    fn write(
+        &mut self,
+        device: &ID3D12Device,
+        hosted: &std::sync::Arc<crate::texevents::Hosted>,
+        texture: &ID3D12Resource,
+        words: &[u32; 10],
+        dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> bool {
+        use std::sync::Arc;
+        const KIND: D3D12_DESCRIPTOR_HEAP_TYPE = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let address = Arc::as_ptr(hosted) as usize;
+        let index = ((address >> 4) ^ (address >> 13) ^ words[4] as usize) % STREAMED_SRV_CACHE_SIZE;
+        self.entries.resize_with(STREAMED_SRV_CACHE_SIZE, || None);
+        let entry = &mut self.entries[index];
+        let current = match entry {
+            Some(entry) if entry.hosted.as_ptr() == Arc::as_ptr(hosted) && entry.words == *words => entry,
+            _ => {
+                // One-time views follow the ordinary path and require no CPU descriptor.
+                *entry = Some(StreamedSrvEntry { hosted: Arc::downgrade(hosted), words: *words, ready: false });
+                return false;
+            }
+        };
+        let Some((_, start, step)) = self.source.get_or_init(|| {
+            // SAFETY: a CPU-only heap on the renderer's device.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: KIND,
+                    NumDescriptors: STREAMED_SRV_CACHE_SIZE as u32,
+                    ..Default::default()
+                }).ok()?;
+                let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let step = device.GetDescriptorHandleIncrementSize(KIND) as usize;
+                Some((heap, start, step))
+            }
+        }) else { return false };
+        let source = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + index * step };
+        if !current.ready {
+            let Some(desc) = streamed_srv_desc(hosted, texture, words) else { return false };
+            let _zone = larp_tracy::zone_fine!("views: cache a repeated streamed SRV");
+            // SAFETY: this thread owns the source slot and borrows the live texture.
+            unsafe { device.CreateShaderResourceView(texture, Some(&desc), source) };
+            current.ready = true;
+        }
+        let _zone = larp_tracy::zone_fine!("views: copy a cached streamed SRV");
+        // SAFETY: a CPU-only source with the exact live texture and view, and
+        // the existing caller's serialization for writes to the destination.
+        unsafe { device.CopyDescriptorsSimple(1, dest, source, KIND) };
+        true
     }
-    #[cfg(feature = "diagnostics")]
-    crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
-    crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone()), hosted))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view
@@ -4103,8 +4745,97 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
+/// Batch the common placed SRV nulls for a retired frame set. Its slots are
+/// private until the caller returns them to the allocator.
+pub(super) fn null_placed_srvs(views: impl Iterator<Item = (D3D12_CPU_DESCRIPTOR_HANDLE, u32, u32)>) {
+    struct Sources {
+        _heap: ID3D12DescriptorHeap,
+        handles: [D3D12_CPU_DESCRIPTOR_HANDLE; 11],
+    }
+    static SOURCES: std::sync::OnceLock<Option<Sources>> = std::sync::OnceLock::new();
+    const KIND: D3D12_DESCRIPTOR_HEAP_TYPE = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let sources = SOURCES.get_or_init(|| {
+        // SAFETY: a CPU-only source heap. Each source descriptor is written
+        // once before it is shared with the retirement workers.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: KIND,
+                NumDescriptors: 11,
+                ..Default::default()
+            }).ok()?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart();
+            let step = host.device.GetDescriptorHandleIncrementSize(KIND) as usize;
+            let handles = std::array::from_fn(|i| {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step };
+                let mut words = [0u32; 10];
+                words[1] = i as u32;
+                let desc = if i == 1 { null_buffer_view_desc() } else { null_like_desc(&words).unwrap_or_else(null_view_desc) };
+                host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+                at
+            });
+            Some(Sources { _heap: heap, handles })
+        }
+    });
+
+    let mut dest = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 256];
+    let mut src = dest;
+    let mut count = 0;
+    let copy = |dest: &[D3D12_CPU_DESCRIPTOR_HANDLE], src: &[D3D12_CPU_DESCRIPTOR_HANDLE]| {
+        // SAFETY: each range spans one slot. Destinations are disjoint and
+        // owned by this retired set, and the sources are in a CPU-only heap.
+        unsafe {
+            host.device.CopyDescriptors(
+                dest.len() as u32, dest.as_ptr(), None, src.len() as u32, src.as_ptr(), None, KIND,
+            );
+        }
+        for at in dest {
+            crate::shows::wrote(*at, None, "null");
+        }
+    };
+    for (at, resource_dimension, view_dimension) in views {
+        let index = if resource_dimension == 1 {
+            1
+        } else if (2..=10).contains(&view_dimension) {
+            view_dimension as usize
+        } else {
+            0
+        };
+        if let Some(sources) = sources {
+            dest[count] = at;
+            src[count] = sources.handles[index];
+            count += 1;
+            if count == dest.len() {
+                copy(&dest, &src);
+                count = 0;
+            }
+        } else if index == 1 {
+            null_buffer_view(at);
+        } else {
+            let mut words = [0u32; 10];
+            words[1] = view_dimension;
+            null_like(&words, at);
+        }
+    }
+    if count != 0 {
+        copy(&dest[..count], &src[..count]);
+    }
+}
+
+/// The title object may already have been freed when its staging slot retires.
+/// Consult the host resource still owned by the slot if its view needs the dimension.
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    write_null(view, at, |_| {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
+    let Some(host) = host() else { return };
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (

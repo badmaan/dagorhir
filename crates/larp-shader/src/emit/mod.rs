@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, no_vignette, no_vignette_summary, rules_for};
+pub use by_hash::{code_key, no_vignette, no_vignette_summary, rules_for, rules_for_with_code};
 pub mod sites;
 mod container;
 mod counted;
@@ -126,13 +126,14 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_TABLE_ENTRY, USER_TABLE_SHIFT, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
+pub use shader::{CONSTANTS_TILE_SHIFT, CONSTANTS_TILES, constants_tile_slot};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
@@ -184,12 +185,20 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether a table's constants in the heap view are read through constant
+/// buffer views of it (`shader::CONSTANTS_TILES`, the constant cache).
+/// Both the translator and the host use the same opt-in.
+pub fn table_cbv_uldc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_HOST_CBV_ULDC").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: the default passes (127).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -197,7 +206,11 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 512 control-flow simplification,
+///   1024 floating-point phi and select folding, 2048 reuse of reversed comparisons
+///   alongside 4, and 4096 elimination of provably redundant unsigned clamps.
+///
+///   128 hoist uniform heap handles from loops and equivalent branches.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -206,7 +219,9 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
+use by_hash::lighting_opt_passes;
+
+/// `LARP_SHADER_OPT`'s value; the default passes when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
@@ -215,7 +230,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -334,22 +349,58 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// An offline translation can run alongside device creation. Its host
+/// settings apply only to this worker, never to the live device.
+#[derive(Clone, Copy)]
+pub struct TranslationProfile {
+    pub nvidia: bool,
+    pub wave32: bool,
+    pub view_heap_limit: u32,
+    pub view_title_limit: u32,
+}
+
+thread_local! {
+    static OFFLINE: std::cell::Cell<Option<TranslationProfile>> = const { std::cell::Cell::new(None) };
+}
+
+impl TranslationProfile {
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<TranslationProfile>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                OFFLINE.set(self.0);
+            }
+        }
+        let _reset = Reset(OFFLINE.replace(Some(self)));
+        f()
+    }
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
-    let p = crate::spill::build(&native)?;
+    translate_native(&c, &native, false)
+}
+
+/// Translate the first supported native program in `c`, already unpacked
+/// for its resource metadata by the caller.
+pub fn translate_native(c: &Container<'_>, native: &NativeProgram, quad_masked: bool) -> Result<HostShader, ShaderError> {
+    if quad_masked {
+        return lower::with_quad_mask(|| translate_native(c, native, false));
+    }
+    let _zone = larp_tracy::zone!("shader: translate");
+    let p = crate::spill::build(native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    if let Some(q) = sites::substituted(c, native, &p) {
+        match translate_built(c, native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, native, &p)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the

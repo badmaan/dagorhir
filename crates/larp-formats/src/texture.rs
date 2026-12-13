@@ -820,7 +820,21 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+        self.walk::<true, false>(tiled, linear, mip, slice, row_pitch, depth_pitch)
+    }
+
+    /// Detiles a thin mip from its own bytes. For a packed mip tail, pass
+    /// the entire tail block starting at its base. The layout still
+    /// supplies the mip's geometry and swizzle.
+    pub fn detile_thin_mip(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        self.walk::<true, true>(tiled, linear, mip, 0, row_pitch, depth_pitch)
     }
 
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
@@ -833,12 +847,12 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
-        self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
+        self.walk::<false, false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
     /// Copies contiguous runs in one direction between the two layouts.
     #[allow(clippy::too_many_arguments)]
-    fn walk<const DETILE: bool>(
+    fn walk<const DETILE: bool, const THIN_MIP_BYTES: bool>(
         &self,
         src: &[u8],
         dst: &mut [u8],
@@ -881,13 +895,24 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        if tiled_len < self.bytes_from(mip) as usize || linear_len < need {
+        let required_tiled = if THIN_MIP_BYTES {
+            if self.thick || self.desc.dimension == Dimension::Tex3d || self.desc.samples != 1 || depth != 1 {
+                return Err(Error::Unsupported);
+            }
+            self.thin_mip_extent(m)
+        } else {
+            self.bytes_from(mip)
+        };
+        if tiled_len < required_tiled as usize || linear_len < need {
             return Err(Error::TooSmall);
         }
+        let base = |slice| {
+            if THIN_MIP_BYTES { 0 } else { u64::from(slice) * self.slice_size + m.offset }
+        };
         if self.desc.swizzle == Swizzle::LINEAR {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
-                let base = u64::from(s) * self.slice_size + m.offset;
+                let base = base(s);
                 for y in 0..m.height {
                     let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
@@ -938,7 +963,7 @@ impl Layout {
                     let base = if self.thick {
                         m.offset + u64::from(s) * slab
                     } else {
-                        u64::from(s) * self.slice_size + m.offset
+                        base(s)
                     } as usize;
                     let z_off = table.axes[2][tz + inner as usize] as usize;
                     let linear_z = z as usize * depth_pitch;
@@ -984,7 +1009,7 @@ impl Layout {
             let base = if self.thick {
                 m.offset + u64::from(s) * slab
             } else {
-                u64::from(s) * self.slice_size + m.offset
+                base(s)
             } as usize;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
@@ -1014,6 +1039,16 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// Bytes in a single thin subresource, including padding or its
+    /// shared mip-tail block.
+    pub fn thin_mip_extent(&self, mip: &Mip) -> u64 {
+        if mip.tail.is_some() {
+            self.alignment
+        } else {
+            u64::from(mip.pitch) * u64::from(mip.rows) * u64::from(self.desc.element_bytes)
+        }
     }
 }
 
@@ -1849,6 +1884,38 @@ mod tests {
         ] {
             for &bpe in &[1u32, 4, 16] {
                 verify_layout(desc(Dimension::Tex1d, [137, 1, 3], 3, bpe, 1, swizzle), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn detile_thin_mip_matches_full_layout_bytes() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            for (element_bytes, block) in [(1, 1), (4, 1), (8, 4), (16, 4)] {
+                let layout = Layout::new(&desc(
+                    Dimension::Tex2d, [341, 171, 3], 7, element_bytes, block, swizzle,
+                ))
+                .unwrap();
+                let mut tiled = vec![0; layout.size as usize];
+                fill_pattern(&mut tiled, 0xABCD_EF01);
+                for (mip, m) in layout.mips.iter().enumerate() {
+                    let pitch = m.width as usize * element_bytes as usize + 17;
+                    let bytes = pitch * m.height as usize;
+                    let extent = layout.thin_mip_extent(m) as usize;
+                    for slice in 0..layout.slices {
+                        let from = (u64::from(slice) * layout.slice_size + m.offset) as usize;
+                        let mut expected = vec![0xAA; bytes];
+                        let mut actual = expected.clone();
+                        layout.detile(&tiled, mip as u32, slice, &mut expected, pitch, bytes).unwrap();
+                        let window = &tiled[from..][..extent];
+                        layout.detile_thin_mip(window, mip as u32, &mut actual, pitch, bytes).unwrap();
+                        assert_eq!(actual, expected, "{swizzle:?}, mip {mip}, slice {slice}");
+                        assert!(matches!(
+                            layout.detile_thin_mip(&window[..extent - 1], mip as u32, &mut actual, pitch, bytes),
+                            Err(Error::TooSmall)
+                        ));
+                    }
+                }
             }
         }
     }

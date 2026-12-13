@@ -21,9 +21,9 @@
 //! thread's arena overtook meanwhile is a spare. Idle spares go back
 //! after the load ([`Staging::trim`]).
 //!
-//! What the users keep for it: a piece's bytes are read and its copy queued
-//! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! Serialize the snapshot and its order of publication for overlapping
+//! source ranges. A cut pins a unique destination until taken(), so heap
+//! lanes can release their allocator lock while copying under source locks.
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -32,7 +32,7 @@ use crate::host::host;
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+pub(crate) const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
 /// Maximum number of simultaneously idle spare arenas (excluding `current`)
 /// retained per [`Staging`] before excess idle arenas are released on trim
@@ -92,9 +92,9 @@ pub(crate) struct Staging {
     made: fn(bool, u64),
 }
 
-// SAFETY: the arenas' mappings are written only by the holder of the
-// `Staging` (each user keeps it behind its own lock); D3D12 objects are
-// free-threaded.
+// SAFETY: allocation and retirement are locked. Each writer exclusively
+// owns its cut range, pinned by usage.waiting until publication and
+// submission. D3D12 objects are free-threaded.
 unsafe impl Send for Staging {}
 
 impl Staging {
@@ -102,6 +102,12 @@ impl Staging {
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
         Staging { arenas: Vec::new(), current: None, name, made }
+    }
+
+    /// A cut with no caller-provided allocation can only use an arena
+    /// already in this staging pool. Standalone pieces never seed it.
+    pub(crate) fn has_arenas(&self) -> bool {
+        !self.arenas.is_empty()
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -199,6 +205,15 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// One fresh arena cut will be queued as several parts, each with its
+    /// own call to `taken`. Account for all of them before publication.
+    pub(crate) fn split(&mut self, piece: &Piece, parts: u32) {
+        if let Some(i) = piece.arena {
+            debug_assert!(parts > 0);
+            self.arenas[i].as_mut().unwrap().usage.waiting += parts - 1;
+        }
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
@@ -207,6 +222,18 @@ impl Staging {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
             usage.waiting = usage.waiting.saturating_sub(1);
             usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
+    /// Takes all outstanding pieces from this pool in one submission.
+    /// Call only under exclusive ownership of every pending piece.
+    pub(crate) fn take_all(&mut self, number: u64) {
+        for arena in self.arenas.iter_mut().flatten() {
+            let usage = &mut arena.usage;
+            if usage.waiting != 0 {
+                usage.waiting = 0;
+                usage.sent_in = usage.sent_in.max(number);
+            }
         }
     }
 
@@ -247,6 +274,24 @@ pub(crate) struct Want {
 }
 
 impl Want {
+    /// Optional GPU-local backing for immutable fed-heap staging pieces.
+    /// Oversize buffers, unavailable resources and low headroom use normal uploads.
+    pub(crate) fn make_fed(self) -> Option<Made> {
+        if !self.own && crate::host::fed_ordered_local()
+            && let Some(host) = host()
+            && crate::heaps::gpu_upload_supported(&host.device)
+            && crate::heaps::prewarm_headroom_now(crate::heaps::Kind::GpuUpload)
+            && let Some((buffer, data)) = crate::heaps::card_mapped_buffer(
+                &host.device, crate::hostmem::Pool::Upload, ARENA, false, true,
+            )
+        {
+            crate::host::name(&buffer, || self.name.into());
+            (self.made)(true, ARENA);
+            return Some(Made { buffer, data, own: false, len: self.len });
+        }
+        self.make()
+    }
+
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {

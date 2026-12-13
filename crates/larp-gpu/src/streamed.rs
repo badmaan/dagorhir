@@ -151,9 +151,15 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+///
+/// `LARP_STREAMED_GIVE_UP=0` keeps the pages: the title's pool takes the
+/// chunks again, and each page given up is a demand-zero fault at its next
+/// write (with streaming, ~165k a second), besides the discard's own
+/// working-set trim on every processor the process runs on.
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if pages.is_empty() || *KEEP.get_or_init(|| std::env::var_os("LARP_STREAMED_GIVE_UP").is_some_and(|v| v == "0")) {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");

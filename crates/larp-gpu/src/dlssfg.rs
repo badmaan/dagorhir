@@ -319,6 +319,15 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// MVFG and Ditto's interface restoration use the same eight layer PSOs.
+pub(crate) fn precompile_layer() -> Option<bool> {
+    if asked() == 0 {
+        return None;
+    }
+    let (generator, count) = wanted();
+    (count != 0 && matches!(generator, Generator::Mvfg | Generator::Ditto)).then(crate::mvfg::interface_ready)
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();

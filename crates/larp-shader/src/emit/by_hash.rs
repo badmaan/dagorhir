@@ -96,6 +96,9 @@ pub fn no_vignette() -> bool {
 
 /// Notes `rule` for the run's line when it is a [`NO_VIGNETTE`] entry.
 fn note_vignette(rule: &Code, patched: bool) {
+    if super::OFFLINE.get().is_some() {
+        return;
+    }
     use std::sync::atomic::Ordering;
     if let Some(i) = NO_VIGNETTE.iter().position(|c| std::ptr::eq(c, rule)) {
         NO_VIGNETTE_SEEN[i].store(true, Ordering::Relaxed);
@@ -134,7 +137,10 @@ pub fn no_vignette_summary() -> Option<String> {
 /// stored, on this host, in the table's order: a program may have several, each a stretch of
 /// its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_for_key((code.len(), code_key(code)))
+}
+
+fn code_rules_for_key((len, fnv): (usize, u64)) -> impl Iterator<Item = &'static Code> {
     let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
     CODE.iter()
         .chain(opt_in)
@@ -409,6 +415,7 @@ pub(super) struct Lowering {
     pub halves: bool,
     /// [`BATCHED_LANE_READS`].
     pub batch: bool,
+    pub paired_exchange: bool,
     /// [`COUNTED_VIEWS`].
     pub counted: bool,
     /// [`CHOSEN_SAMPLERS`].
@@ -432,7 +439,8 @@ fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
-        batch: BATCHED_LANE_READS.contains(&h),
+        batch: BATCHED_LANE_READS.contains(&h) || lane_groups(h),
+        paired_exchange: paired_exchange(h),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
@@ -451,6 +459,7 @@ thread_local! {
             alike: false,
             halves: false,
             batch: false,
+            paired_exchange: false,
             counted: false,
             chosen_samplers: false,
             own_barriers: None,
@@ -529,6 +538,86 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+/// Static, program-specific switch selections. The cache stores the
+/// effective values consumed by lowering, independent of table order.
+struct Gate {
+    switch: &'static str,
+    hashes: &'static [u64],
+    enabled: std::sync::OnceLock<bool>,
+}
+
+impl Gate {
+    const fn new(switch: &'static str, hashes: &'static [u64]) -> Self {
+        Self { switch, hashes, enabled: std::sync::OnceLock::new() }
+    }
+
+    fn on(&self) -> bool {
+        *self.enabled.get_or_init(|| std::env::var_os(self.switch).map_or(self.switch == "LARP_SHADER_MESH_RESERVE", |v| v == "1"))
+    }
+
+    fn active(&self, hash: u64) -> bool {
+        self.hashes.contains(&hash) && self.on()
+    }
+
+    // Existing programs keep their original switch on every host. Additional
+    // programs can use that same lowering on NVIDIA wave32 only.
+    fn mesh(&self, hash: u64, wide: &Gate) -> bool {
+        if self.hashes.contains(&hash) {
+            self.on()
+        } else {
+            wide.on() && nvidia_wave32() && wide.hashes.binary_search(&hash).is_ok()
+        }
+    }
+}
+
+struct Profiles {
+    paired_exchange: Gate,
+    light_mask: Gate,
+    light_votes: Gate,
+    lane_groups: Gate,
+    wave_election: Gate,
+    leaf_quad_zero: Gate,
+    grouped_smem: Gate,
+    march_rows: Gate,
+    matrix_rows: Gate,
+    graphics_words: &'static [(u64, u8, &'static [u8])],
+    mesh_records: Gate,
+    pixel_records: Gate,
+    mesh_reserve: Gate,
+    mesh_sample_once: Gate,
+    table_bounds: Gate,
+    mesh_lane_prefix: Gate,
+    wide_records: Gate,
+    wide_prefix: Gate,
+    packed_lights: Gate,
+    shifts: Gate,
+    light_words: Gate,
+    water_words: Gate,
+    packed_water: Gate,
+    bounded_lighting: Gate,
+    bounded_mesh: Gate,
+    opt_lighting: Gate,
+    opt_irradiance: Gate,
+    opt_gather: Gate,
+    restricted: &'static [u64],
+    slots: &'static [(u8, &'static [u8])],
+    masks: &'static [(u64, usize, usize, &'static [u16])],
+}
+
+static PROFILE: Profiles = include!("by_hash/profiles.rs");
+
+pub(super) fn paired_exchange(hash: u64) -> bool {
+    PROFILE.paired_exchange.active(hash)
+}
+
+pub(super) fn light_mask(hash: u64) -> bool {
+    PROFILE.light_mask.active(hash)
+}
+
+pub(super) fn light_votes(hash: u64) -> bool {
+    PROFILE.light_votes.active(hash)
+}
+
 /// The rule for the program in `c`, if it has one.
 pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
@@ -554,13 +643,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    let program = super::translated_program(&c).ok();
+    rules_for_with_code(&c, program.as_ref().map(|p| (p.code.len(), code_key(&p.code))))
+}
+
+/// As [`rules_for`], with the stored GFX10 code's length and [`code_key`] already
+/// available. Passing None gives only rules known from the container itself.
+pub fn rules_for_with_code(c: &Container<'_>, code: Option<(usize, u64)>) -> [u8; 32] {
+    let h = hash(c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in code.into_iter().flat_map(code_rules_for_key) {
         note_vignette(rule, false);
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
@@ -573,7 +668,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -603,6 +698,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            ..
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -634,7 +730,228 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    let extra = lighting_opt_passes(h) & !super::shader_opt();
+    if extra != 0 {
+        f.u64(9);
+        f.u32(extra);
+        any = true;
+    }
+    if paired_exchange(h) {
+        f.u64(10);
+        any = true;
+    }
+    if light_mask(h) {
+        f.u64(0x4c495447);
+        any = true;
+    }
+    if light_votes(h) {
+        f.u64(0x564f5445);
+        any = true;
+    }
+    if wave_election(h) {
+        f.u64(0x57415645);
+        f.source(include_str!("lower/election.rs"));
+        any = true;
+    }
+    if march_rows(h) {
+        f.u64(0x4d415243);
+        f.source(include_str!("lower/march.rs"));
+        any = true;
+    }
+    if inline_profiled_table_entries(h) {
+        f.u64(11);
+        let restricted = PROFILE.restricted.contains(&h);
+        f.bool(restricted);
+        if restricted {
+            f.list(PROFILE.slots, |f, &(slot, entries)| {
+                f.u8(slot);
+                f.list(entries, |f, &entry| f.u8(entry));
+            });
+        }
+        any = true;
+    }
+    if packed_table_words(h) {
+        f.u64(0x504c4954);
+        any = true;
+    }
+    if inline_lighting_shifts(h) {
+        f.u64(0x53484946);
+        any = true;
+    }
+    if let Some((slot, entries)) = graphics_words(h) {
+        f.u64(0x47574f52);
+        f.u8(slot);
+        f.usize(entries.len());
+        for &entry in entries {
+            f.u8(entry);
+        }
+        f.source(include_str!("lower/graphics_words.rs"));
+        any = true;
+    }
+    if matrix_rows(h) {
+        f.u64(0x4d524f57);
+        f.source(include_str!("bitcode/opt/matrix.rs"));
+        any = true;
+    }
+    if table_bounds(h) {
+        f.u64(0x54424f55);
+        f.source(include_str!("bitcode/opt/table_bounds.rs"));
+        any = true;
+    }
+    if mesh_reserve(h) {
+        f.u64(0x4d525356);
+        f.source(include_str!("bitcode/opt/reserve.rs"));
+        any = true;
+    }
+    if mesh_sample_once(h) {
+        f.u64(0x4d534f4e);
+        f.source(include_str!("bitcode/opt/retry.rs"));
+        any = true;
+    }
+    if pixel_records(h) {
+        f.u64(0x50524543);
+        f.source(include_str!("bitcode/opt/records.rs"));
+        f.source(include_str!("bitcode/opt/table_bounds.rs"));
+        any = true;
+    }
+    if mesh_records(h) {
+        f.u64(0x4d524543);
+        f.source(include_str!("bitcode/opt/records.rs"));
+        any = true;
+    }
+    if mesh_lane_prefix(h) {
+        f.u64(12);
+        f.source(include_str!("lower/mesh_prefix.rs"));
+        any = true;
+    }
+    if leaf_quad_zero(h) {
+        f.u64(0x4c515a31);
+        f.source(include_str!("bitcode/opt/leaf.rs"));
+        any = true;
+    }
+    if let Some((count, first, order)) = mask_order(h) {
+        f.u64(0x4d41534b);
+        f.usize(count);
+        f.usize(first);
+        f.list(order, |f, &v| f.u32(u32::from(v)));
+        any = true;
+    }
+    if grouped_smem(h) {
+        f.u64(13);
+        f.source(include_str!("lower/groupable.rs"));
+        any = true;
+    }
+    any |= super::bitcode::opt::scoped::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+fn nvidia_wave32() -> bool {
+    super::host_nvidia() && super::host_uses_wave32()
+}
+
+fn lane_groups(hash: u64) -> bool {
+    PROFILE.lane_groups.active(hash) && nvidia_wave32()
+}
+
+pub(super) fn wave_election(hash: u64) -> bool {
+    PROFILE.wave_election.active(hash) && nvidia_wave32()
+}
+
+pub(super) fn leaf_quad_zero(hash: u64) -> bool {
+    PROFILE.leaf_quad_zero.active(hash)
+}
+
+pub(super) fn mask_order(hash: u64) -> Option<(usize, usize, &'static [u16])> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let &(_, n, first, order) = PROFILE.masks.iter().find(|v| v.0 == hash)?;
+    (nvidia_wave32() && *ON.get_or_init(|| std::env::var_os("LARP_SHADER_PIXEL_MASKS").is_some_and(|v| v == "1")))
+        .then_some((n, first, order))
+}
+
+pub(super) fn grouped_smem(hash: u64) -> bool {
+    PROFILE.grouped_smem.active(hash)
+}
+
+pub(super) fn march_rows(hash: u64) -> bool {
+    PROFILE.march_rows.active(hash) && nvidia_wave32() && !super::table_cbv_uldc()
+}
+
+pub(super) fn graphics_words(hash: u64) -> Option<(u8, &'static [u8])> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("LARP_SHADER_GRAPHICS_WORDS").is_some_and(|v| v == "1"))
+        || !nvidia_wave32()
+    {
+        return None;
+    }
+    let choices = PROFILE.graphics_words;
+    let (_, slot, entries) = choices[choices.binary_search_by_key(&hash, |p| p.0).ok()?];
+    Some((slot, entries))
+}
+
+pub(super) fn matrix_rows(hash: u64) -> bool {
+    let gate = &PROFILE.matrix_rows;
+    gate.on() && nvidia_wave32() && gate.hashes.binary_search(&hash).is_ok()
+}
+
+pub(super) fn table_bounds(hash: u64) -> bool {
+    let gate = &PROFILE.table_bounds;
+    gate.on() && nvidia_wave32() && gate.hashes.binary_search(&hash).is_ok()
+}
+
+pub(super) fn mesh_reserve(hash: u64) -> bool {
+    nvidia_wave32() && PROFILE.mesh_reserve.active(hash)
+}
+
+pub(super) fn mesh_sample_once(hash: u64) -> bool {
+    nvidia_wave32() && PROFILE.mesh_sample_once.active(hash)
+}
+
+pub(super) fn pixel_records(hash: u64) -> bool {
+    let gate = &PROFILE.pixel_records;
+    gate.on() && nvidia_wave32() && gate.hashes.binary_search(&hash).is_ok()
+}
+
+pub(super) fn mesh_records(hash: u64) -> bool {
+    PROFILE.mesh_records.mesh(hash, &PROFILE.wide_records)
+}
+
+pub(super) fn mesh_lane_prefix(hash: u64) -> bool {
+    PROFILE.mesh_lane_prefix.mesh(hash, &PROFILE.wide_prefix)
+}
+
+pub(super) fn lighting_entry(hash: u64, slot: u8, entry: u32) -> bool {
+    !PROFILE.restricted.contains(&hash) || PROFILE.slots.iter().any(|&(index, entries)| {
+        index == slot && u8::try_from(entry).is_ok_and(|n| entries.contains(&n))
+    })
+}
+
+pub(super) fn inline_lighting_shifts(hash: u64) -> bool {
+    PROFILE.packed_lights.active(hash) || PROFILE.shifts.active(hash)
+}
+
+pub(super) fn inline_profiled_table_entries(hash: u64) -> bool {
+    inline_lighting_shifts(hash) || PROFILE.light_words.active(hash)
+        || PROFILE.water_words.active(hash) || PROFILE.packed_water.active(hash)
+}
+
+pub(super) fn packed_table_words(hash: u64) -> bool {
+    PROFILE.packed_lights.active(hash) || PROFILE.packed_water.active(hash)
+}
+
+/// Pass bits enter the same program's digest after subtracting global passes.
+pub(super) fn lighting_opt_passes(hash: u64) -> u32 {
+    use super::bitcode::opt;
+    let mut passes = 0;
+    if PROFILE.bounded_lighting.active(hash) || PROFILE.bounded_mesh.active(hash) {
+        passes |= opt::BOUNDED_INDEX;
+    }
+    if PROFILE.opt_lighting.active(hash) || PROFILE.opt_gather.active(hash) {
+        passes |= opt::CFG | opt::FLOAT_PHIS;
+    }
+    if PROFILE.opt_irradiance.active(hash) {
+        passes |= opt::CFG | opt::FLOAT_PHIS | opt::HOIST;
+    }
+    passes
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -642,6 +959,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 pub(super) struct Feed(blake3::Hasher);
 
 impl Feed {
+    // Only the hash-gated implementation lives in the per-program key.
+    // The gate, call site, shared lowering and serializer are global.
+    pub(super) fn source(&mut self, text: &str) {
+        self.usize(text.len());
+        self.0.update(text.as_bytes());
+    }
+
     pub(super) fn u64(&mut self, v: u64) {
         self.0.update(&v.to_le_bytes());
     }
@@ -687,6 +1011,33 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_words_use_only_two_free_rows() {
+        let choices = PROFILE.graphics_words;
+        assert!(choices.windows(2).all(|t| t[0].0 < t[1].0));
+        for &(_, _, words) in choices {
+            assert!((1..=8).contains(&words.len()));
+            assert!(words.iter().enumerate().all(|(i, x)| !words[..i].contains(x)));
+        }
+    }
+
+    #[test]
+    fn table_bounds_keys_are_sorted_and_unique() {
+        assert!(PROFILE.table_bounds.hashes.windows(2).all(|hs| hs[0] < hs[1]));
+        assert!(PROFILE.pixel_records.hashes.windows(2).all(|hs| hs[0] < hs[1]));
+    }
+
+    #[test]
+    fn wider_mesh_tables_are_sorted_and_preserve_existing_gates() {
+        for (original, wide) in [
+            (&PROFILE.mesh_records, &PROFILE.wide_records),
+            (&PROFILE.mesh_lane_prefix, &PROFILE.wide_prefix),
+        ] {
+            assert!(wide.hashes.windows(2).all(|hs| hs[0] < hs[1]));
+            assert!(wide.hashes.iter().all(|h| !original.hashes.contains(h)));
+        }
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy

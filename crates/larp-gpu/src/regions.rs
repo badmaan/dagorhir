@@ -483,6 +483,14 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
+/// Collect before copying so no ownership lock spans a memory read.
+pub(crate) fn exclude_taken(from: usize, to: usize, busy: &mut Vec<(usize, usize)>) {
+    // Only these two heaps can supply a taken buffer (wcheap::registering).
+    if ANY_TAKEN.load(Acquire) && (WC_HEAPS.meets(from, to - from) || COHERENT.meets(from, to - from)) {
+        busy.extend(meeting(&owned_map(), from, to).filter(|r| r.2 == Owner::Taken).map(|r| (r.0, r.1)));
+    }
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Acquire) {
@@ -1577,6 +1585,25 @@ mod tests {
                 assert!(!set.contains(base + LEN, 1));
             }
         }
+    }
+
+    #[test]
+    fn shadow_copy_omits_taken_bytes() {
+        let a = 0x5556_0000_0000usize;
+        let free = |lo, hi| {
+            let mut busy = Vec::new();
+            exclude_taken(lo, hi, &mut busy);
+            crate::shadow::outside(lo, hi, busy)
+        };
+        WC_HEAPS.add(a, 64);
+        COHERENT.add(a + 128, 64);
+        assert!(take(a, 64) && take(a + 128, 64));
+        assert!(free(a + 128, a + 192).is_empty());
+        assert_eq!(free(a - 1, a + 193), [(a - 1, a), (a + 64, a + 128), (a + 192, a + 193)]);
+        assert!(free(a + 1, a + 63).is_empty());
+        assert_eq!(free(a + 1, a + 129), [(a + 64, a + 128)]);
+        assert!(untake(a) && untake(a + 128));
+        assert_eq!(free(a, a + 192), [(a, a + 192)]);
     }
 
     #[test]

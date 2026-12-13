@@ -20,8 +20,10 @@
 //! first pages, as many as its chunk's size rounded to 64 KiB (the title
 //! maps no more of a block), and a small page, at the hand-out; all of them
 //! when the block or the emptied small page goes back to the free ones
-//! (one a storage read still writes: when it leaves its rest). So what the
-//! process has committed of the arena is what is handed out, and a title
+//! (one a storage read still writes: when it leaves its rest), or, where
+//! asked, up to a cap, kept committed and closed to every access until a
+//! hand-out opens them again ([`Parked`]). So what the process can access of the arena is
+//! what is handed out, and a title
 //! or layer access to memory given back faults as it would on the console
 //! once the unmap ran, where it read whatever the next owner wrote. The
 //! layer's own reads of title memory at an address it holds from before a
@@ -216,18 +218,34 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// `LARP_STREAM_BUDGET_SCALE=n` (2 to 4): the title's streamed-memory
+/// budgets times `n`, and the pager's arena with them (`hooks::pager_init`),
+/// so that a card with the memory for it keeps more levels resident and
+/// streams less again. Unset or 1: the title's.
+pub fn budget_scale() -> u64 {
+    static SCALE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("LARP_STREAM_BUDGET_SCALE").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(1)
+    })
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    tracing::info!(title_mb = own >> 20, scale = budget_scale(), "streamed memory: the title's pool budget");
+    if asked == 0 && budget_scale() > 1 && own != 0 {
+        scale_budgets(t, own, (own * budget_scale()) & !0xFFFF, "LARP_STREAM_BUDGET_SCALE");
+        return;
+    }
+    if asked == 0 {
+        return;
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -237,6 +255,12 @@ fn lower_budget() {
         );
         return;
     }
+    scale_budgets(t, own, asked, source);
+}
+
+/// The title's pool budget `own` becomes `to`, its category budgets in the
+/// same ratio (said).
+fn scale_budgets(t: &Title, own: u64, to: u64, source: &str) {
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -245,17 +269,17 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = ((u128::from(c[0]) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF;
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    unsafe { (t.budget as *mut u64).write_volatile(to) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
-        asked >> 20,
+        to >> 20,
         source,
         mb(0),
         mb(1)
@@ -269,7 +293,12 @@ pub fn open(base: usize, len: usize) {
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
-    *state() = Some(State::new(base, pages));
+    let arena = State::new(base, pages);
+    if arena.parked.cap != 0 {
+        let cap_mb = u64::from(arena.parked.cap) * PAGE as u64 >> 20;
+        tracing::info!(cap_mb, "streamed memory: keep a bounded pool of zeroed committed pages");
+    }
+    *state() = Some(arena);
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -470,6 +499,94 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Pages given back and kept committed, closed to every access.
+    parked: Parked,
+    /// Blocks given back to be parked (first page, order, committed pages):
+    /// out of the free ones until the zeroing thread has cleared and closed
+    /// their pages ([`zeroer`]).
+    zeroing: Vec<(u32, usize, u32)>,
+}
+
+/// Pages given back that stay committed with no access ([`PAGE_NOACCESS`]),
+/// up to a cap (`LARP_PAGER_PARK_MB`, default 0: every page goes back to the
+/// system, as before), instead of going back to the system.
+///
+/// A page decommitted at its release and committed again at its next
+/// hand-out came back as fresh pages: the first write to each 4 KiB of it
+/// (a storage read's copy, the title's own fill) faulted and the system
+/// zeroed it, about 100,000 a second while the title streams, and the
+/// decommit itself stood on the title's thread. A block to be parked leaves
+/// the free ones; the zeroing thread ([`zeroer`]) zeroes its pages, closes
+/// them and gives it back, so a parked page handed out again holds zeros,
+/// as a page committed anew does, and is opened with no fault. An access to
+/// a parked page faults, as an access to a decommitted page did (the
+/// layer's reads of memory it holds from before a release still fail in the
+/// kernel, `crate::safecopy`); between the release and the zeroing thread's
+/// turn the block can still be read, its old bytes or zeros.
+///
+/// [`PAGE_NOACCESS`]: windows_sys::Win32::System::Memory::PAGE_NOACCESS
+struct Parked {
+    /// A bit per arena page.
+    bits: Vec<u64>,
+    count: u32,
+    cap: u32,
+}
+
+impl Parked {
+    fn new(pages: u32) -> Parked {
+        let mb = std::env::var("LARP_PAGER_PARK_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let cap = (mb.saturating_mul(1 << 20) / PAGE as u64).min(u64::from(pages)) as u32;
+        let words = if cap == 0 { 0 } else { (pages as usize).div_ceil(64) };
+        Parked { bits: vec![0; words], count: 0, cap }
+    }
+
+    fn is(&self, page: u32) -> bool {
+        self.bits[page as usize / 64] >> (page % 64) & 1 != 0
+    }
+
+    fn set(&mut self, page: u32, on: bool) {
+        let (word, bit) = (page as usize / 64, 1u64 << (page % 64));
+        if on {
+            self.bits[word] |= bit;
+        } else {
+            self.bits[word] &= !bit;
+        }
+    }
+
+    /// Whether the cap has room for `pages` more: if so they are counted
+    /// now, and parked once the zeroing thread has cleared them ([`zeroer`]).
+    fn reserve(&mut self, pages: u32) -> bool {
+        if pages == 0 || pages > self.cap - self.count {
+            return false;
+        }
+        self.count += pages;
+        true
+    }
+}
+
+/// Opens (`open`) or closes the `pages` committed pages from `page` to
+/// every access; false (said) if the system refused.
+fn protect(base: usize, page: u32, pages: u32, open: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect};
+    let started = std::time::Instant::now();
+    let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
+    let mut old = 0;
+    // SAFETY: committed pages of the arena's reservation, which is ours;
+    // parked ones nothing is handed out in.
+    let done = unsafe {
+        VirtualProtect(at as *const _, len, if open { PAGE_READWRITE } else { PAGE_NOACCESS }, &mut old)
+    } != 0;
+    add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+    if !done {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            open,
+            error = std::io::Error::last_os_error().to_string(),
+            "streamed memory: the host refused to change the protection of arena pages"
+        );
+    }
+    done
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -492,6 +609,71 @@ fn settle_resting(
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Blocks were queued for the zeroing thread ([`State::zeroing`]).
+static ZERO_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Starts the zeroing thread ([`zeroer`]) the first time a block is parked.
+fn zeroer_started() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("larp-pager-zero".into()).spawn(zeroer);
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "streamed memory: no zeroing thread; given-back pages wait for a hand-out to zero them");
+        }
+    });
+}
+
+/// The zeroing thread: takes the blocks given back to be parked, zeroes
+/// their pages, closes them and gives the blocks back to the free ones. A
+/// parked page handed out again holds zeros, as a page committed anew
+/// does, and costs no fault.
+fn zeroer() {
+    #[cfg(windows)]
+    // SAFETY: the current thread's pseudo handle.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let mut st = state();
+    loop {
+        let Some(s) = st.as_mut() else {
+            st = ZERO_WAKE.wait(st).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        let Some((page, order, committed)) = s.zeroing.pop() else {
+            st = ZERO_WAKE.wait(st).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        let base = s.base;
+        // Zeroed with the lock let go: the block is out of the free ones
+        // and nothing holds it.
+        drop(st);
+        zero_pages(base, page, committed);
+        let closed = protect(base, page, committed, false);
+        st = state();
+        let Some(s) = st.as_mut() else { continue };
+        if closed {
+            for p in page..page + committed {
+                s.parked.set(p, true);
+            }
+            add(PARKS, 1);
+            COMMITTED.fetch_sub(u64::from(committed) * PAGE as u64, Relaxed);
+            PARKED.fetch_add(u64::from(committed) * PAGE as u64, Relaxed);
+        } else {
+            s.parked.count -= committed;
+            State::decommit_at(base, page, committed);
+        }
+        s.buddy.give(page, order);
+    }
+}
+
+/// Zeroes the `pages` pages from `page` (committed and open).
+fn zero_pages(base: usize, page: u32, pages: u32) {
+    let started = std::time::Instant::now();
+    // SAFETY: committed, writable pages of the arena that nothing holds.
+    unsafe { std::ptr::write_bytes((base + page as usize * PAGE) as *mut u8, 0, pages as usize * PAGE) };
+    add(ZERO_NS, started.elapsed().as_nanos() as u64);
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -508,6 +690,8 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            parked: Parked::new(pages),
+            zeroing: Vec::new(),
         }
     }
 
@@ -546,28 +730,116 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
-            self.buddy.give(page, order);
+            Self::let_go(self.base, &mut self.parked, &mut self.zeroing, &mut self.buddy, page, order, committed);
         }
+    }
+
+    /// A block nothing holds and no read writes: to be zeroed and parked if
+    /// the cap has room, else its pages back to the system and it to the free
+    /// ones.
+    fn let_go(
+        base: usize,
+        parked: &mut Parked,
+        zeroing: &mut Vec<(u32, usize, u32)>,
+        buddy: &mut Buddy,
+        page: u32,
+        order: usize,
+        committed: u32,
+    ) {
+        if parked.reserve(committed) {
+            zeroing.push((page, order, committed));
+            ZERO_WAKE.notify_one();
+            zeroer_started();
+            return;
+        }
+        Self::decommit_at(base, page, committed);
+        buddy.give(page, order);
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let (resting, buddy, parked, zeroing) = (&mut self.resting, &mut self.buddy, &mut self.parked, &mut self.zeroing);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
-            },
+            |page, order, committed| Self::let_go(base, parked, zeroing, buddy, page, order, committed),
         );
     }
 
+    /// Clears and parks the blocks waiting for the zeroing thread here, on
+    /// the caller's thread: a hand-out found no room while they waited.
+    fn zero_now(&mut self) -> bool {
+        if self.zeroing.is_empty() {
+            return false;
+        }
+        add(ZEROED_HERE, 1);
+        for (page, order, committed) in std::mem::take(&mut self.zeroing) {
+            self.parked_zeroed(page, order, committed);
+        }
+        true
+    }
+
+    /// Zeroes the `committed` pages of the block at `page` (open, its own:
+    /// out of the free ones), closes and parks them, and gives the block back
+    /// to the free ones.
+    fn parked_zeroed(&mut self, page: u32, order: usize, committed: u32) {
+        zero_pages(self.base, page, committed);
+        if protect(self.base, page, committed, false) {
+            for p in page..page + committed {
+                self.parked.set(p, true);
+            }
+            add(PARKS, 1);
+            COMMITTED.fetch_sub(u64::from(committed) * PAGE as u64, Relaxed);
+            PARKED.fetch_add(u64::from(committed) * PAGE as u64, Relaxed);
+        } else {
+            self.parked.count -= committed;
+            Self::decommit_at(self.base, page, committed);
+        }
+        self.buddy.give(page, order);
+    }
+
     /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// free ones: parked ones are opened, the others committed; false if the
+    /// host refused (what was opened or committed of them goes back).
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
+        if self.parked.count == 0 {
+            return self.commit_new(page, pages);
+        }
+        let end = page + pages;
+        let mut p = page;
+        while p < end {
+            let parked = self.parked.is(p);
+            let q = (p + 1..end).find(|&q| self.parked.is(q) != parked).unwrap_or(end);
+            let done = if parked {
+                let opened = protect(self.base, p, q - p, true);
+                if opened {
+                    for r in p..q {
+                        self.parked.set(r, false);
+                    }
+                    self.parked.count -= q - p;
+                    add(UNPARKS, 1);
+                    let len = u64::from(q - p) * PAGE as u64;
+                    PARKED.fetch_sub(len, Relaxed);
+                    COMMITTED.fetch_add(len, Relaxed);
+                }
+                opened
+            } else {
+                self.commit_new(p, q - p)
+            };
+            if !done {
+                if p > page {
+                    Self::decommit_at(self.base, page, p - page);
+                }
+                return false;
+            }
+            p = q;
+        }
+        true
+    }
+
+    /// Commits `pages` pages from `page`, none of them committed.
+    fn commit_new(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -593,10 +865,6 @@ impl State {
     /// to the free ones, go back to the system. Refused (said): they stay
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
-    }
-
     fn decommit_at(base: usize, page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
@@ -624,7 +892,8 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.buddy.take(order) else {
+        let taken = self.buddy.take(order).or_else(|| self.zero_now().then(|| self.buddy.take(order)).flatten());
+        let Some(page) = taken else {
             add(REFUSED_ROOM, 1);
             return None;
         };
@@ -707,7 +976,8 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.buddy.take(0) else {
+        let taken = self.buddy.take(0).or_else(|| self.zero_now().then(|| self.buddy.take(0)).flatten());
+        let Some(page) = taken else {
             add(REFUSED_ROOM, 1);
             return None;
         };
@@ -1029,12 +1299,19 @@ const SYSTEM_NS: usize = 24;
 /// the nanoseconds in them.
 const IN_FLIGHT_ASKS: usize = 25;
 const IN_FLIGHT_NS: usize = 26;
-const COUNTS: usize = 27;
+/// Runs of pages parked at a release, and opened again at a hand-out ([`Parked`]).
+const PARKS: usize = 27;
+const UNPARKS: usize = 28;
+/// Hand-outs that zeroed waiting blocks themselves; nanoseconds zeroing.
+const ZEROED_HERE: usize = 29;
+const ZERO_NS: usize = 30;
+const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
-/// Bytes of the arena committed now.
+/// Bytes of the arena committed now, handed out; and parked ([`Parked`]).
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+static PARKED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1066,7 +1343,7 @@ pub(crate) fn line(frames: f64) {
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         frame, {:.3} ms in them), parked {:.1} MB ({:.1} runs parked and {:.1} opened a frame, {:.3} ms zeroing, {:.2} hand-outs zeroed themselves); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1094,6 +1371,11 @@ pub(crate) fn line(frames: f64) {
         c[COMMITS],
         c[DECOMMITS],
         c[SYSTEM_NS] / 1e6,
+        mb(PARKED.load(Relaxed)),
+        c[PARKS],
+        c[UNPARKS],
+        c[ZERO_NS] / 1e6,
+        c[ZEROED_HERE],
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
         textures,

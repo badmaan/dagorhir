@@ -59,7 +59,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::gfx10::{Encoding, Fields, Instruction, Operand};
+use crate::gfx10::{Encoding, Fields, Instruction, Operand, Words};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, Structured};
 use crate::ShaderError;
@@ -599,7 +599,7 @@ impl Synthetic {
             offset,
             encoding: Encoding::Vop1,
             opcode: 0,
-            words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
+            words: Words::from([VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)]),
         }
     }
 
@@ -2920,14 +2920,14 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                     offset,
                     encoding: Encoding::Vop1,
                     opcode: 1,
-                    words: vec![0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src],
+                    words: [0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src].into_iter().collect(),
                 },
                 // s_mov_b32 s<dst>, constant
                 (Some(Reg::S(dst)), Source::Const(_)) if dst < 106 => Instruction {
                     offset,
                     encoding: Encoding::Sop1,
                     opcode: 3,
-                    words: vec![0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src],
+                    words: [0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src].into_iter().collect(),
                 },
                 _ => return Err("listed load destination"),
             };
@@ -2940,7 +2940,7 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
 }
 
 /// An instruction we encode, checked to decode as `name`.
-fn encoded(words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, &'static str> {
+fn encoded(words: Words, encoding: Encoding, opcode: u16, name: &str, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, &'static str> {
     let machine = Instruction { offset, encoding, opcode, words };
     let inst = crate::ir::inst_of(machine, wave64, vgprs).map_err(|_| "an instruction the substitution encodes")?.ok_or("an instruction the substitution encodes")?;
     if inst.name() != name {
@@ -2990,7 +2990,7 @@ fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: 
     let (op, name) = if wave64 { (4, "s_mov_b64") } else { (3, "s_mov_b32") };
     let vcc = u32::from(crate::ir::VCC);
     let mov = |dst: u32, src: u32, offset: usize| {
-        encoded(vec![0xBE80_0000 | dst << 16 | op << 8 | src], Encoding::Sop1, op as u16, name, offset, wave64, vgprs)
+        encoded([0xBE80_0000 | dst << 16 | op << 8 | src].into_iter().collect(), Encoding::Sop1, op as u16, name, offset, wave64, vgprs)
     };
     let (save, restore) = match planned.vcc {
         Some(k) => (vec![mov(u32::from(k), vcc, site.entry)?], vec![mov(vcc, u32::from(k), site.exit)?]),
@@ -3001,8 +3001,8 @@ fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: 
     blocks[e].exit = Exit::Jump(head);
     let flag = u32::from(planned.synthetic(Kind::Proceed).spare + PROCEED);
     // v_cmp_ne_u32_e32 vcc, 0, v<flag>; s_cbranch_vccz (to X')
-    let test = encoded(vec![0x7C00_0000 | 0xC5 << 17 | flag << 9 | 128], Encoding::Vopc, 0xC5, "v_cmp_ne_u32", site.entry, wave64, vgprs)?;
-    let branch = encoded(vec![0xBF80_0000 | 6 << 16], Encoding::Sopp, 6, "s_cbranch_vccz", site.entry, wave64, vgprs)?;
+    let test = encoded([0x7C00_0000 | 0xC5 << 17 | flag << 9 | 128].into_iter().collect(), Encoding::Vopc, 0xC5, "v_cmp_ne_u32", site.entry, wave64, vgprs)?;
+    let branch = encoded([0xBF80_0000 | 6 << 16].into_iter().collect(), Encoding::Sopp, 6, "s_cbranch_vccz", site.entry, wave64, vgprs)?;
     let proceed = planned.synthetic(Kind::Proceed).inst(site.entry, wave64);
     let mut added = vec![
         block(site.entry, vec![proceed, test, branch], Exit::Branch { taken: out, not_taken: cand }),

@@ -2,7 +2,56 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod mesh;
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_FENCE_COMPARE: AtomicUsize = AtomicUsize::new(0);
+
+/// Use the host's fence notification for the title's standard fence wait.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !std::env::var_os("LARP_OPT_FENCE_WAIT").is_some_and(|value| value == "1") {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|hooks| hooks.fence_wait) else {
+        return;
+    };
+    DEFAULT_FENCE_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: the exact build and entry bytes are checked before the title starts.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    // SAFETY: a non-null descriptor comes from the verified title entry.
+    let uses_default = unsafe { desc.as_ref() }.is_some_and(|desc| {
+        desc.context == 0 && desc.compare == DEFAULT_FENCE_COMPARE.load(Ordering::Relaxed)
+    });
+    // SAFETY: the title passes a live object or null. The wait only accepts our fence type.
+    if uses_default && unsafe { larp_hle::fence::wait_title(obj, expected) } {
+        return;
+    }
+    let _zone = larp_tracy::zone!("title fence: original wait");
+    type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+    // SAFETY: installing the detour saves the original with this ABI.
+    let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+    original(obj, expected, desc, mode);
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -751,7 +800,7 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         return 0;
     }
     let (pre, pre_size) = (read(g.prereserved), read(g.prereserved_size));
-    let size = if pre != 0 && pre_size != 0 { pre_size } else { window_size } as usize;
+    let size = (if pre != 0 && pre_size != 0 { pre_size } else { window_size } * larp_hle::pager::budget_scale()) as usize;
     const MEM_RESERVE: u32 = 0x2000;
     const PAGE_READWRITE: u32 = 4;
     let arena =
@@ -806,11 +855,11 @@ extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
 /// into window A; the allocator's arena is both windows); and an item over
 /// a texture the card writes reads a block of the layer's (below).
 ///
-/// The item (`rage_tex_readback_item`): +8 its descriptor (width +8, height
+/// The item (`tex_readback_item`): +8 its descriptor (width +8, height
 /// +0xA, depth +0xC, dimension +0xE, format +0xF), +0x18 the CPU's source,
 /// +0x24 the size, +0x30 the texture, +0x38 the getter, +0x40 the mip
 /// (eight bytes copied), +0x48 the kind, +0x50 the copy's destination,
-/// +0x58 the row pitch. The texture (`rage_gpu_resource`): +8 the count,
+/// +0x58 the row pitch. The texture (`gpu_resource`): +8 the count,
 /// +0xC the stride (low 12 bits), +0xE the bind flags, +0x10 the memory
 /// flags, +0x18 the memory, +0x20 the resource, +0x30 the attribute list,
 /// +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
@@ -983,6 +1032,675 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     Ok(())
 }
 
+/// The retail +3d972b0 jobs drain 28 queues of 32-byte object records.
+/// A worker may take a prefix together. The shared tail always runs
+/// through the original dispatch, including its final unsuccessful claim.
+mod title_object_jobs {
+    use super::{AtomicUsize, Ordering, RETAIL_BUILD};
+    use std::sync::atomic::AtomicU32;
+
+    static IMAGE: AtomicUsize = AtomicUsize::new(0);
+    const DRAIN: usize = 0x4ee_a9a0;
+    // The fixed array at +940bff0 precedes the boundaries pointer at
+    // +957f178. Larger or unexpected ranges stay entirely on the title path.
+    const MAX_END: u32 = (0x957_f178 - 0x940_bff0) / 32;
+    const RUN: u32 = 8;
+    const TAIL: u32 = 16;
+
+    type Drain = unsafe extern "system" fn(*mut u32);
+
+    /// No cursor updates inside the owned range. The original drain
+    /// never lets a callback see this private cursor or its end.
+    #[inline(always)]
+    unsafe fn dispatch(image: usize, first: u32, stop: u32, original: Drain) {
+        type Update = unsafe extern "system" fn(usize, usize, u32, u64);
+        // SAFETY: +26786e0 publishes this array before dispatch. +4eea9a0
+        // captures the frame and base once per invocation. The successful
+        // CAS gives this worker sole responsibility for [first, stop).
+        unsafe {
+            let frame = ((image + 0x77a_e494) as *const u32).read_volatile();
+            let base = ((image + 0x77a_e168) as *const usize).read_volatile();
+            let begin = base + first as usize * 32;
+            for i in 0..stop - first {
+                let record = begin + i as usize * 32;
+                if ((record + 12) as *const u8).read() & 1 == 0 {
+                    // The checked binary sets RDX to zero on this branch.
+                    // Leave that path and all remaining slots to the title.
+                    let mut rest = [first + i, stop];
+                    original(rest.as_mut_ptr());
+                    return;
+                }
+                if i + 2 < stop - first && ((record + 76) as *const u8).read() & 1 != 0 {
+                    // Hint only the address held by a reserved slot. Read
+                    // the real object and vtable again on its own turn.
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    let next = ((record + 64) as *const usize).read_unaligned();
+                    _mm_prefetch(next.wrapping_add(0x28) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(next.wrapping_add(0x90) as *const i8, _MM_HINT_T0);
+                }
+                let object = (record as *const usize).read_unaligned();
+                let target = ((object + 0x28) as *const usize).read_unaligned();
+                let bits = ((record + 16) as *const u64).read_unaligned();
+                let vtable = (target as *const usize).read_unaligned();
+                let function = ((vtable + 0x10) as *const usize).read_unaligned();
+                // The title compares against three common destinations
+                // then calls that same target in all four cases.
+                let update: Update = std::mem::transmute(function);
+                update(target, object, frame, bits >> 8);
+            }
+        }
+    }
+
+    unsafe extern "system" fn drain<const PRIVATE: bool>(queue: *mut u32) {
+        let image = IMAGE.load(Ordering::Acquire);
+        // SAFETY: +26786e0 sets each aligned cursor and its fixed exclusive
+        // end before launch. +4eea9a0 accesses only those two words, never
+        // publishes the pointer or passes it to an object. Both callers
+        // discard its return value. They own the job and its completion.
+        unsafe {
+            let original: Drain = std::mem::transmute(image + DRAIN);
+            let end = queue.add(1).read();
+            if end <= MAX_END {
+                let cursor = AtomicU32::from_ptr(queue);
+                let mut at = cursor.load(Ordering::Relaxed);
+                let minimum = if PRIVATE { 8 } else { RUN + TAIL };
+                while end.saturating_sub(at) >= minimum {
+                    // Limit private runs to a quarter of the remaining
+                    // queue to leave work for the other members.
+                    let run = if PRIVATE { ((end - at) / 4).min(16) } else { RUN };
+                    match cursor.compare_exchange_weak(at, at + run, Ordering::SeqCst, Ordering::Relaxed) {
+                        Ok(_) => {
+                            // Only this worker owns [at, at + run).
+                            if PRIVATE {
+                                dispatch(image, at, at + run, original);
+                            } else {
+                                let mut local = [at, at + run];
+                                original(local.as_mut_ptr());
+                            }
+                            at = cursor.load(Ordering::Relaxed);
+                        }
+                        Err(actual) => at = actual,
+                    }
+                }
+            }
+            // Keep a shared tail for load balancing and exactly one final
+            // unsuccessful shared XADD per invocation, including late joins.
+            original(queue);
+        }
+    }
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if hash != RETAIL_BUILD {
+            return;
+        }
+        let mode = match std::env::var("LARP_TITLE_OBJECT_JOBS").as_deref() {
+            Ok("1") => 1, // read hints only
+            Ok("2") => 2, // grouped claims only
+            Ok("3") => 3, // both
+            Ok("4") => 4, // grouped claims without private atomics
+            _ => return,
+        };
+        let mut code = blake3::Hasher::new();
+        // Check queue setup, both drain calls, inner loop and producer.
+        for (rva, len) in [(0x267_86e0, 0x7b), (0x267_77b0, 0xcf), (DRAIN, 0xcd), (0x3d9_6230, 0x27b)] {
+            // SAFETY: the retail image is mapped before title execution.
+            code.update(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) });
+        }
+        if code.finalize().to_hex().as_str() != "f352fb7124540e159bdd2f001a56f51523bab68aa5c588daa7faffa8d8092215" {
+            tracing::warn!("object job code changed, retaining original");
+            return;
+        }
+        if mode & 1 != 0 {
+            // Both branches enter at +4eeaa14. Replay MOV RCX,[RDX+28h]
+            // and ADD RAX,RBX. Hint only live, current object fields read by
+            // +792d0 and +8eee0. No extra pointer loads or register changes.
+            let old = [0x48, 0x8b, 0x4a, 0x28, 0x48, 0x01, 0xd8];
+            let stub = [
+                0x48, 0x8b, 0x4a, 0x28, 0x48, 0x01, 0xd8,
+                0x0f, 0x18, 0x8a, 0x90, 0x00, 0x00, 0x00, // prefetcht0 [rdx+90h]
+                0x0f, 0x18, 0x89, 0x20, 0x01, 0x00, 0x00, // prefetcht0 [rcx+120h]
+                0x0f, 0x18, 0x89, 0x3d, 0x03, 0x00, 0x00, // prefetcht0 [rcx+33dh]
+                0xc3,
+            ];
+            // SAFETY: whole retail instructions above with both entries
+            // at the first instruction. The stub preserves outputs and flags.
+            if let Err(error) = unsafe { larp_loader::call_stub(base + 0x4ee_aa14, &old, &stub) } {
+                tracing::warn!(%error, "object job hints unavailable");
+            }
+        }
+        if mode >= 2 {
+            let hook = if mode == 4 { drain::<true> } else { drain::<false> };
+            IMAGE.store(base, Ordering::Release);
+            for (rva, call) in [
+                (0x267_7814, [0xe8, 0x87, 0x31, 0x87, 0x02]),
+                (0x267_7864, [0xe8, 0x37, 0x31, 0x87, 0x02]),
+            ] {
+                // SAFETY: independent direct calls to the checked function
+                // above. Single claims can race grouped ones on the same word.
+                if let Err(error) = unsafe { larp_loader::call_site(base + rva, &call, hook as *const () as usize) } {
+                    tracing::warn!(%error, rva, "object job call left intact");
+                }
+            }
+        }
+    }
+}
+
+/// The packed ID validator in the retail compaction job. Specialize
+/// only the direct call after the title has checked the virtual target.
+mod title_id {
+    use super::{AtomicUsize, Ordering, RETAIL_BUILD};
+
+    static CALLER: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    // The validator saves RSI and RDI and reserves 40 bytes. Its caller's
+    // return address is therefore at [rsp+64] inside this leaf. Only the
+    // compaction loop has the array, offset and length in R15/R13/R12.
+    #[unsafe(naked)]
+    extern "system" fn resolve(_table: usize, _packed: u32) -> usize {
+        core::arch::naked_asm!(
+            // +4da2450 and +4da24a0. Leave unusual IDs on the original path.
+            "mov eax, edx",
+            "and eax, 0x3fffff",
+            "cmp eax, 0x3fffff",
+            "je 3f",
+            "mov r8, [rcx + 0x60]",
+            "mov r10d, eax",
+            "shr r10d, 3",
+            "movzx r10d, byte ptr [r8 + r10]",
+            "mov r8d, eax",
+            "and r8d, 7",
+            "bt r10d, r8d",
+            "jnc 3f",
+            "mov r8d, [rcx + 0x40]",
+            "mov r9, [rcx + 0x38]",
+            "imul eax, r8d",
+            "mov rax, [r9 + rax]",
+            // A hint only. Use a future input on the same page and inside
+            // the same array. The ID delta predicts the next table index
+            // if both IDs belong to this table. Never load that entry.
+            "mov r10, [rip + {caller}]",
+            "cmp [rsp + 0x40], r10",
+            "jne 2f",
+            "lea r10, [r13 + 16]",
+            "cmp r10, r12",
+            "jae 2f",
+            "lea r10, [r15 + r13]",
+            "mov r11d, r10d",
+            "and r11d, 0xfff",
+            "cmp r11d, 4096 - 20",
+            "ja 2f",
+            "mov r10d, [r10 + 16]",
+            "sub r10d, r14d",
+            "add r10d, edx",
+            "and r10d, 0x3fffff",
+            "imul r10d, r8d",
+            "prefetcht0 [r9 + r10]",
+            "2:",
+            "ret",
+            "3:",
+            "jmp qword ptr [rip + {original}]",
+            caller = sym CALLER,
+            original = sym ORIGINAL,
+        )
+    }
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if hash != RETAIL_BUILD || !std::env::var_os("LARP_TITLE_ID_LOOKAHEAD").is_some_and(|v| v == "1") {
+            return;
+        }
+        // SAFETY: the selected image is mapped and has not started. Check
+        // the loop, validator, stack layout and specialized helpers together.
+        let code = unsafe { std::slice::from_raw_parts((base + 0x4da_21d0) as *const u8, 0x30e) };
+        if blake3::hash(code).to_hex().as_str() != "d83b5370746c7ecf2ff2dd50ea2231a74abc27b6f705984c67039abad1840250" {
+            tracing::warn!("packed ID loop differs, retaining original");
+            return;
+        }
+        CALLER.store(base + 0x4da_22d9, Ordering::Release);
+        ORIGINAL.store(base + 0x4da_2450, Ordering::Release);
+        let call = [0xe8, 0x70, 0, 0, 0];
+        // SAFETY: one whole direct call in the checked routine. The
+        // replacement reads the same current slot and returns its pointer.
+        if let Err(error) = unsafe {
+            larp_loader::call_site(base + 0x4da_23db, &call, resolve as *const () as usize)
+        } {
+            tracing::warn!(%error, "packed ID lookahead unavailable");
+        }
+    }
+}
+
+/// Copy 116-byte records without reloading a full vector over a fresh
+/// byte or dword store. Keep source edits, then store all four destination
+/// vectors in title order, including the 12-byte overlap. The stamp and
+/// optional owner field are re-read for each record. DX wraps per slot.
+fn phase_record_copy(hash: &str, base: usize) {
+    if hash != RETAIL_BUILD
+        || !std::env::var_os("LARP_PHASE78_RECORDS").is_some_and(|v| v == "1")
+        || !std::is_x86_feature_detected!("avx2")
+    {
+        return;
+    }
+    // SAFETY: mapped retail image before startup. Check the setup and
+    // continuation, epilogue, inlined load/return, and read-only OR mask.
+    let mut checked = blake3::Hasher::new();
+    for (at, len) in [(0x29_2680, 0x11a), (0x29_312e, 42), (0x4ee_1290, 7), (0x618_c023, 32)] {
+        checked.update(unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) });
+    }
+    if checked.finalize().to_hex().as_str() != "66908f4c8069a5bbfb61d59c6499b01c9b0d8865e17d61659ca7c9695538d1bd" {
+        tracing::warn!("phase 78 record code changed, retaining original");
+        return;
+    }
+    const CODE: [u8; 182] = [
+        0x0f, 0xb7, 0x15, 0x80, 0xb2, 0x17, 0x08, // movzx edx, word [title+840d918h]
+        0x4c, 0x8d, 0x95, 0x30, 0x01, 0x00, 0x00, // lea r10, [rbp+0x130]
+        0x49, 0x8b, 0x4a, 0xb8, // mov rcx, [r10-0x48]
+        0x48, 0x8b, 0x1d, 0x2e, 0x3d, 0x17, 0x08, // mov rbx,[title+84063d8h]
+        0x6b, 0xf8, 0x74, // imul edi, eax, 0x74
+        0x48, 0x01, 0xf9, // add rcx, rdi
+        0xc4, 0xe2, 0x7d, 0x58, 0x0d, 0xdb, 0xbd, 0x51, 0x07, // loop: vpbroadcastd ymm1,[title+77ae494h]
+        0x80, 0xbd, 0x70, 0x02, 0x00, 0x00, 0x00, // cmp [rbp+0x270], 0x0
+        0xc5, 0xfe, 0x6f, 0x01, // vmovdqu ymm0, [rcx]
+        0xc5, 0xf9, 0x7e, 0x49, 0x08, // vmovd [rcx+0x8], xmm1
+        0x74, 0x0c, // je merge
+        0x80, 0x49, 0x05, 0x04, // or [rcx+0x5], 0x4
+        0xc5, 0xfd, 0xeb, 0x05, 0x4c, 0x99, 0xef, 0x05, // vpor ymm0,ymm0,[byte 5 mask]
+        0xc4, 0xe3, 0x7d, 0x02, 0xc1, 0x04, // merge: vpblendd ymm0,ymm0,ymm1,4
+        0x41, 0x80, 0x7a, 0x04, 0x00, // cmp [r10+0x4], 0x0
+        0xc5, 0xfe, 0x6f, 0x51, 0x40, // vmovdqu ymm2, [rcx+0x40]
+        0xc5, 0xfc, 0x10, 0x59, 0x54, // vmovups ymm3, [rcx+0x54]
+        0x74, 0x1e, // je copy
+        0x49, 0x8b, 0x7a, 0x38, // mov rdi, [r10+0x38]
+        0xc4, 0xe2, 0x7d, 0x58, 0x8f, 0xf4, 0x00, 0x00, 0x00, // vpbroadcastd ymm1, [rdi+0xf4]
+        0xc5, 0xf9, 0x7e, 0x49, 0x58, // vmovd [rcx+0x58], xmm1
+        0xc4, 0xe3, 0x6d, 0x02, 0xd1, 0x40, // vpblendd ymm2, ymm2, ymm1, 0x40
+        0xc4, 0xe3, 0x65, 0x02, 0xd9, 0x02, // vpblendd ymm3, ymm3, ymm1, 0x2
+        0xc5, 0xfe, 0x6f, 0x49, 0x20, // copy: vmovdqu ymm1,[rcx+20h]
+        0x6b, 0xfa, 0x74, // imul edi, edx, 0x74
+        0x48, 0x01, 0xdf, // add rdi, rbx
+        0xff, 0xc0, // inc eax
+        0x48, 0x83, 0xc1, 0x74, // add rcx, 0x74
+        0x66, 0xff, 0xc2, // inc dx
+        0xc5, 0xfc, 0x11, 0x5f, 0x54, // vmovups [rdi+0x54], ymm3
+        0xc5, 0xfe, 0x7f, 0x57, 0x40, // vmovdqu [rdi+0x40], ymm2
+        0xc5, 0xfe, 0x7f, 0x4f, 0x20, // vmovdqu [rdi+0x20], ymm1
+        0xc5, 0xfe, 0x7f, 0x07, // vmovdqu [rdi], ymm0
+        0x39, 0xf0, // cmp eax, esi
+        0x0f, 0x82, 0x75, 0xff, 0xff, 0xff, // jb loop
+        0x90, // nop
+        0x4d, 0x8b, 0x52, 0x28, // mov r10, [r10+0x28]
+        0x66, 0x89, 0x15, 0xd1, 0xb1, 0x17, 0x08, // mov [title+840d918h],dx
+    ];
+    let at = base + 0x29_2691;
+    // SAFETY: whole block, no external entry. EAX starts at a zero-extended
+    // u16, ESI is the u32 exclusive end, so the final increment fits u32.
+    // Only R10 is live through the checked continuation. The epilogue
+    // restores nonvolatiles and clears upper lanes before returning.
+    let old = unsafe { (at as *const [u8; CODE.len()]).read_unaligned() };
+    match unsafe { larp_loader::patch(at, &old, &CODE) } {
+        Ok(()) => tracing::info!("phase 78 record copy placed"),
+        Err(error) => tracing::warn!(%error, "phase 78 record copy unavailable"),
+    }
+}
+
+/// Independent read hints in the retail phase 78 loop. No prefetched
+/// value is substituted for a title load across a callback.
+fn phase_object_prefetch(hash: &str, base: usize) {
+    if hash != RETAIL_BUILD {
+        return;
+    }
+    let mode = match std::env::var("LARP_PHASE78_PREFETCH").as_deref() {
+        Ok("1") => 1, // current object only
+        Ok("2") => 2, // also prefetch the fourth following header
+        _ => return,
+    };
+    let install = |at, old: &[u8], before: &[u8], after: &[u8]| {
+        let mut stub = Vec::new();
+        stub.extend_from_slice(before);
+        stub.extend_from_slice(old);
+        stub.extend_from_slice(after);
+        stub.push(0xc3);
+        // SAFETY: exact retail instructions checked before title startup.
+        // No branch enters the middle and no RIP-relative operands move.
+        // Each stub preserves the original outputs and all live registers.
+        match unsafe { larp_loader::call_stub(base + at, old, &stub) } {
+            Ok(()) => tracing::info!(at, mode, "phase 78 prefetch placed"),
+            Err(error) => tracing::warn!(at, %error, "phase 78 prefetch unavailable"),
+        }
+    };
+    // Current object is live and its +10h and +138h fields were just
+    // tested. Read its pointer fields, use them for PREFETCHT0 only.
+    // EAX is overwritten by the displaced final load. Flags untouched.
+    install(0x326_2773, &[0x8b, 0x81, 0xe4, 0, 0, 0], &[
+        0x48, 0x8b, 0x41, 0x08,          // mov rax,[rcx+8]
+        0x0f, 0x18, 0x48, 0x50,          // prefetcht0 [rax+50h]
+        0x0f, 0x18, 0x48, 0x10,          // prefetcht0 [rax+10h]
+        0x48, 0x8b, 0x81, 0x10, 1, 0, 0, // mov rax,[rcx+110h]
+        0x0f, 0x18, 0x48, 0x18,          // prefetcht0 [rax+18h]
+    ], &[]);
+    // RBP already contains the 64-byte record array. Issue the hint
+    // before the intervening virtual call and visibility tests.
+    install(0x326_44fb, &[0x48, 0x8b, 0x28, 0x48, 0x8b, 0x02], &[], &[
+        0x0f, 0x18, 0x4d, 0x20, // prefetcht0 [rbp+20h]
+    ]);
+    if mode == 2 {
+        // At this point the title selected one of two contiguous lists.
+        // R13D is the global index, EBP is the first list's length and
+        // R15D the total. Only load a pointer slot within this list and
+        // the current 4 KiB page. Never dereference the future object.
+        // The flags are immediately replaced by TEST RCX,RCX. RAX is dead.
+        install(0x326_26fb, &[0x4c, 0x8d, 0x34, 0x52, 0x4a, 0x8b, 0x0c, 0xf7], &[], &[
+            0x89, 0xe8,             // mov eax,ebp
+            0x41, 0x39, 0xed,       // cmp r13d,ebp
+            0x41, 0x0f, 0x43, 0xc7, // cmovae eax,r15d
+            0x44, 0x29, 0xe8,       // sub eax,r13d
+            0x83, 0xf8, 0x04,       // cmp eax,4
+            0x76, 0x15,             // jbe ret
+            0x4a, 0x8d, 0x04, 0xf7, // lea rax,[rdi+8*r14]
+            0x80, 0xe4, 0x0f,       // and ah,15
+            0x80, 0xfc, 0x0f,       // cmp ah,15
+            0x74, 0x09,             // je ret (skip final 256 bytes of page)
+            0x4a, 0x8b, 0x44, 0xf7, 0x60, // mov rax,[rdi+8*r14+96]
+            0x0f, 0x18, 0x48, 0x10, // prefetcht0 [rax+10h]
+        ]);
+    }
+}
+
+/// The title job at +4eaa040 may run more than one callback from +63cd0.
+/// Time each invocation there without touching its queue or dependencies.
+#[cfg(feature = "tracy")]
+mod title_nested_clock {
+    use super::{AtomicUsize, Ordering, RETAIL_BUILD};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+    static IMAGE: AtomicUsize = AtomicUsize::new(0);
+    const SITE: usize = 0x6_3e71;
+
+    extern "system" fn invoke(payload: usize, item: usize, callback: usize) -> u8 {
+        // SAFETY: the retail dispatch passes the aligned payload in rcx,
+        // the enclosing item in rdx and tests al. Read neither after return.
+        unsafe {
+            let original: extern "system" fn(usize, usize) -> u8 = std::mem::transmute(callback);
+            let before = GetLastError();
+            let start = std::time::Instant::now();
+            SetLastError(before);
+            let result = original(payload, item);
+            let after = GetLastError();
+            let ns = start.elapsed().as_nanos() as u64;
+            if ns >= 20_000 {
+                let rva = callback.wrapping_sub(IMAGE.load(Ordering::Acquire));
+                let zone = larp_tracy::zone!("title: nested job callback");
+                zone.text(format_args!("{rva:x} {result} {ns}"));
+            }
+            SetLastError(after);
+            result
+        }
+    }
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if hash != RETAIL_BUILD || !std::env::var_os("LARP_NESTED_JOB_CLOCK").is_some_and(|v| v == "1") {
+            return;
+        }
+        IMAGE.store(base, Ordering::Release);
+        // Both paths join at +63e6a. Keep lea rcx,[rbx+15] and mov rdx,rbx
+        // there. Replay the alignment and pass the callback from [rbx+80].
+        let old = [0x48, 0x83, 0xe1, 0xf0, 0xff, 0x53, 0x50];
+        let mut stub = vec![
+            0x48, 0x83, 0xe1, 0xf0, // and rcx,-16
+            0x4c, 0x8b, 0x43, 0x50, // mov r8,[rbx+0x50]
+            0x48, 0xb8,             // mov rax,imm64
+        ];
+        stub.extend_from_slice(&(invoke as *const () as usize).to_le_bytes());
+        stub.extend([0xff, 0xe0]); // jmp rax
+        // SAFETY: whole instructions checked by the loader before title
+        // startup. No branch enters the replaced instructions midway.
+        if let Err(error) = unsafe { larp_loader::call_stub(base + SITE, &old, &stub) } {
+            tracing::warn!(%error, "nested title job timing unavailable");
+        }
+    }
+}
+
+/// The retail worker dispatcher and phase 78 object loop. Profile the
+/// callback, leaving scheduling and its dependency counters in the title.
+#[cfg(feature = "tracy")]
+mod title_clock {
+    use super::{AtomicUsize, Ordering, RETAIL_BUILD};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+    static IMAGE: AtomicUsize = AtomicUsize::new(0);
+    const OBJECTS: usize = 0x326_1fd0;
+    const OBJECT_SITE: usize = 0x16e_fab6;
+    const JOB_SITE: usize = 0x221_c297;
+
+    extern "system" fn objects(list: usize) {
+        // SAFETY: the original call has the list in rcx and uses no
+        // return value. The two counts are read by its loop at +32625eb.
+        unsafe {
+            let original: extern "system" fn(usize) =
+                std::mem::transmute(IMAGE.load(Ordering::Acquire) + OBJECTS);
+            let before = GetLastError();
+            let zone = larp_tracy::zone!("title: phase 78 object loop");
+            if zone.on() {
+                let first = ((list + 0xac) as *const u32).read_unaligned();
+                let second = ((list + 0x9c) as *const u32).read_unaligned();
+                zone.text(format_args!("{first} {second}"));
+            }
+            SetLastError(before);
+            original(list);
+            let after = GetLastError();
+            drop(zone);
+            SetLastError(after);
+        }
+    }
+
+    /// The two job wrappers call the actual work through their task record.
+    /// Read its function pointer only while the title still owns the job.
+    unsafe fn task_rva(item: usize, wrapper: usize, image: usize) -> usize {
+        let slot = match wrapper {
+            0x257_0310 => 0x30,
+            0x256_fa70 => 0xb0,
+            _ => return 0,
+        };
+        // SAFETY: these two retail wrappers load [rcx+18h] unconditionally
+        // at entry. Their indirect calls use this field of the live task.
+        unsafe {
+            let task = ((item + 0x18) as *const usize).read_unaligned();
+            let target = ((task + slot) as *const usize).read_unaligned();
+            // +2570350 passes align_up(task, 16) in RCX. Both branches
+            // of +5129810 tail-call the second word of this payload.
+            if wrapper == 0x257_0310 && target.wrapping_sub(image) == 0x512_9810 {
+                let payload = (task + 15) & !15;
+                return ((payload + 8) as *const usize).read_unaligned().wrapping_sub(image);
+            }
+            target.wrapping_sub(image)
+        }
+    }
+
+    extern "system" fn job(item: usize, callback: usize, children: u32, pool: u32) -> u8 {
+        // SAFETY: at this one call site the title passes the item in rcx
+        // and tests al. It can release the item inside the callback, so
+        // take no more reads of it here. Preserve both last-error values.
+        unsafe {
+            let original: extern "system" fn(usize) -> u8 = std::mem::transmute(callback);
+            let before = GetLastError();
+            let image = IMAGE.load(Ordering::Acquire);
+            let rva = callback.wrapping_sub(image);
+            let task = task_rva(item, rva, image);
+            let start = std::time::Instant::now();
+            SetLastError(before);
+            let result = original(item);
+            let after = GetLastError();
+            let ns = start.elapsed().as_nanos() as u64;
+            if ns >= 40_000 {
+                let zone = larp_tracy::zone!("title: slow worker job");
+                zone.text(format_args!("{rva:x} {pool} {children} {result} {ns} {task:x}"));
+            }
+            SetLastError(after);
+            result
+        }
+    }
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if hash != RETAIL_BUILD || !std::env::var_os("LARP_TITLE_JOB_CLOCK").is_some_and(|v| v == "1") {
+            return;
+        }
+        IMAGE.store(base, Ordering::Release);
+        // The original worker call is mov rcx,rbx / call [rbx]. A single
+        // call of the same size leaves its exact return address in place.
+        // r12d and r13d are the zero-extended child count and pool index.
+        let mut stub = vec![
+            0x48, 0x89, 0xd9, // mov rcx,rbx
+            0x48, 0x8b, 0x13, // mov rdx,[rbx]
+            0x45, 0x89, 0xe0, // mov r8d,r12d
+            0x45, 0x89, 0xe9, // mov r9d,r13d
+            0x48, 0xb8,       // mov rax,imm64
+        ];
+        stub.extend_from_slice(&(job as *const () as usize).to_le_bytes());
+        stub.extend([0xff, 0xe0]); // jmp rax
+        // SAFETY: exact retail code checked by the loader before the
+        // title starts. No branch enters either displaced instruction.
+        unsafe {
+            let old = [0x48, 0x89, 0xd9, 0xff, 0x13];
+            if let Err(error) = larp_loader::call_stub(base + JOB_SITE, &old, &stub) {
+                tracing::warn!(%error, "title worker timing unavailable");
+            }
+            let call = [0xe8, 0x15, 0x25, 0xb7, 0x01];
+            if let Err(error) = larp_loader::call_site(base + OBJECT_SITE, &call, objects as *const () as usize) {
+                tracing::warn!(%error, "title object loop timing unavailable");
+            }
+        }
+    }
+}
+
+/// Two searches made by the title's worker jobs. Keep the title's first-match
+/// order, including when a flagged or sentinel entry hides a later duplicate.
+mod title_find {
+    use super::RETAIL_BUILD;
+
+    // +1d7580 with the scalar helpers +4f42210 and +4f42240 inlined. Each
+    // packed table has an 8-bit entry count, 16-bit relative offset and 8-byte entries.
+    unsafe extern "system" fn has_key(items: *const usize, count: u16, key: u32) -> u32 {
+        let wanted = key << 2;
+        // SAFETY: same live list, pointer chain, packed table and count as at
+        // these calls in the checked build. No alignment assumed. Read only
+        // the key until we know that this is the first matching entry.
+        unsafe {
+            for i in 0..usize::from(count) {
+                let item = items.add(i).read_unaligned();
+                let object = (item as *const usize).read_unaligned();
+                let table = ((object + 0xc98) as *const usize).read_unaligned() + 8;
+                let mut left = ((table + 3) as *const u8).read() as usize;
+                if left == 0 {
+                    continue;
+                }
+                let offset = ((table + 14) as *const u16).read_unaligned();
+                let mut p = (table + usize::from(offset)) as *const u32;
+                let hit = 'scan: loop {
+                    if left < 4 {
+                        break (0..left).find_map(|j| {
+                            let row = p.add(j * 2);
+                            let tag = row.read_unaligned();
+                            (tag & !3 == wanted).then_some((row, tag))
+                        });
+                    }
+                    for j in 0..4 {
+                        let row = p.add(j * 2);
+                        let tag = row.read_unaligned();
+                        if tag & !3 == wanted {
+                            break 'scan Some((row, tag));
+                        }
+                    }
+                    left -= 4;
+                    p = p.add(8);
+                };
+                if let Some((row, tag)) = hit && tag == wanted {
+                    let value = row.add(1).read_unaligned();
+                    if value != u32::MAX {
+                        // The original SETNE only updates AL.
+                        return (value & !255) | 1;
+                    }
+                }
+            }
+        }
+        if count == 0 { 0 } else { 0xffff_ff00 }
+    }
+
+    // +50705d0 through the constant-key wrappers +50705c0 and +4edf470.
+    // Read each object only after the preceding comparison missed.
+    unsafe extern "system" fn find<const KEY: u32>(owner: usize) -> usize {
+        // SAFETY: the title owns this list for the call, as above.
+        unsafe {
+            if ((owner + 0x28) as *const u64).read_unaligned() & (1u64 << (31 + KEY)) == 0 {
+                return 0;
+            }
+            let n = ((owner + 0x1c) as *const u32).read_unaligned() as usize;
+            if n == 0 {
+                return 0;
+            }
+            let items = ((owner + 0x20) as *const *const usize).read_unaligned();
+            let mut i = 0;
+            while i + 4 <= n {
+                for j in 0..4 {
+                    let item = items.add(i + j).read_unaligned();
+                    if ((item + 16) as *const u32).read_unaligned() == KEY {
+                        return item;
+                    }
+                }
+                i += 4;
+            }
+            while i < n {
+                let item = items.add(i).read_unaligned();
+                if ((item + 16) as *const u32).read_unaligned() == KEY {
+                    return item;
+                }
+                i += 1;
+            }
+        }
+        0
+    }
+
+    pub(super) fn install(hash: &str, base: usize) {
+        if hash != RETAIL_BUILD || !std::env::var_os("LARP_TITLE_FAST_FIND").is_some_and(|v| v == "1") {
+            return;
+        }
+        // SAFETY: complete routines in the selected image, before title
+        // execution. Confirm even the callees have not been rewritten.
+        let mut code = blake3::Hasher::new();
+        for (rva, len) in [(0x1d7580, 94), (0x4f42210, 110), (0x50705c0, 76), (0x4edf470, 14)] {
+            code.update(unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) });
+        }
+        if code.finalize().to_hex().as_str() != "039c861360f12e59362d272781fcbe07aa2233b0dfc23241f91bf4cd9926e172"
+        {
+            tracing::warn!("title search routines unavailable");
+            return;
+        }
+        let packed = has_key as *const () as usize;
+        let nine = find::<9> as *const () as usize;
+        let seven = find::<7> as *const () as usize;
+        let sites = [
+            (0x3e884, [0xe8, 0xf7, 0x8c, 0x19, 0x00], packed),
+            (0x8f938, [0xe8, 0x43, 0x7c, 0x14, 0x00], packed),
+            (0x50931ef, [0xe8, 0x8c, 0x43, 0x14, 0xfb], packed),
+            (0x8f860, [0xe8, 0x5b, 0x0d, 0xfe, 0x04], nine),
+            (0x8f88e, [0xe8, 0x2d, 0x0d, 0xfe, 0x04], nine),
+            (0x4edf35f, [0xe8, 0x0c, 0x01, 0x00, 0x00], seven),
+        ];
+        // SAFETY: the retail call instructions are mapped before launch.
+        if sites.iter().any(|(rva, call, _)| unsafe {
+            std::slice::from_raw_parts((base + rva) as *const u8, 5) != call
+        }) {
+            tracing::warn!("title search call sites changed");
+            return;
+        }
+        for (rva, call, hook) in sites {
+            // SAFETY: independent complete direct calls to the checked
+            // functions above, validated again by the loader before writing.
+            if let Err(error) = unsafe { larp_loader::call_site(base + rva, &call, hook) } {
+                tracing::warn!(%error, rva, "title search call left intact");
+            }
+        }
+    }
+}
+
 /// The title's function that calls a render phase, as it was; the offset
 /// of the phase's number in its record; and for each number the names of
 /// its zone on the card's rows and of its zone on the recording thread.
@@ -1001,7 +1719,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = larp_hle::cardzones::with_recording_phase(id, || {
+        larp_tracy::in_draw_phase(id, || original(phase))
+    });
     larp_hle::cardzones::title_records(before);
     result
 }
@@ -1011,7 +1731,17 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    mesh::install(blake3_hex, base);
+    title_find::install(blake3_hex, base);
+    title_object_jobs::install(blake3_hex, base);
+    title_id::install(blake3_hex, base);
+    phase_object_prefetch(blake3_hex, base);
+    phase_record_copy(blake3_hex, base);
+    #[cfg(feature = "tracy")]
+    title_nested_clock::install(blake3_hex, base);
+    #[cfg(feature = "tracy")]
+    title_clock::install(blake3_hex, base);
+    if !larp_tracy::ON && !larp_hle::cardzones::lighting_lists() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1069,7 +1799,9 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1336,7 +2068,7 @@ pub(crate) unsafe fn resource_at(resource: *const u8) -> larp_hle::wcheap::Resou
     }
 }
 
-/// A title lock as it is now (`rage_tex_lock`).
+/// A title lock as it is now (`tex_lock`).
 ///
 /// # Safety
 /// `lock` is a lock the title passed to one of its functions, alive for
@@ -1380,7 +2112,7 @@ fn watched_ring_locked(ring: usize, lock: *const u8) {
             continue;
         }
         // SAFETY: the ring the title locked and the lock it passed, alive
-        // for this call (`rage_gpu_buffer_ring`: members +0, flags +0x18,
+        // for this call (`gpu_buffer_ring`: members +0, flags +0x18,
         // counter +0x20; the lock's resource +0x30; a member's memory
         // +0x18).
         unsafe {
@@ -2677,478 +3409,6 @@ pub fn speech(blake3_hex: &str, base: usize) {
 }
 
 // =============================================================================
-// =============================================================================
-// Opt-in deterministic whole-map flying + spinning camera slew driver
-// (`LARP_SLEW_CAM=whole_map`)
-// =============================================================================
-
-#[repr(C, align(16))]
-struct SlewFloat4([f32; 4]);
-
-#[repr(C)]
-struct SlewCmdCtx {
-    args: *mut u64,
-    result: *mut u64,
-    arg_count: u32,
-    result_count: u32,
-}
-
-#[repr(C, align(16))]
-struct SlewCmdArgs {
-    slots: [u64; 16],
-    len: u32,
-}
-
-impl SlewCmdArgs {
-    const fn new() -> Self {
-        Self {
-            slots: [0; 16],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, v: u64) -> &mut Self {
-        let idx = self.len as usize;
-        assert!(idx < self.slots.len(), "slew cmd args overflow");
-        self.slots[idx] = v;
-        self.len += 1;
-        self
-    }
-
-    fn i32(&mut self, v: i32) -> &mut Self {
-        self.push(v as u32 as u64)
-    }
-
-    fn u32(&mut self, v: u32) -> &mut Self {
-        self.push(v as u64)
-    }
-
-    fn f32(&mut self, v: f32) -> &mut Self {
-        self.push(v.to_bits() as u64)
-    }
-
-    fn bool(&mut self, v: bool) -> &mut Self {
-        self.push(u64::from(v))
-    }
-
-    fn vec3(&mut self, v: [f32; 3]) -> &mut Self {
-        let lo = v[0].to_bits() as u64 | ((v[1].to_bits() as u64) << 32);
-        let hi = v[2].to_bits() as u64;
-        self.push(lo).push(hi)
-    }
-}
-
-#[repr(C, align(16))]
-struct SlewCmdResults([u64; 4]);
-
-struct SlewRuntime {
-    base: usize,
-    sites: larp_game::hooks::SlewCam,
-    live: larp_game::slew_cam::SlewLiveState,
-    trigger: Option<larp_game::slew_cam::SlewTriggerPoller>,
-    spline: &'static larp_game::slew_cam::WholeMapSpline,
-    ingame_ticks: u32,
-    cam_handle: i32,
-    logged_active: bool,
-}
-
-static SLEW_TICK_ORIG: AtomicUsize = AtomicUsize::new(0);
-static SLEW_IN_TICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SLEW_RUNTIME: std::sync::OnceLock<std::sync::Mutex<SlewRuntime>> = std::sync::OnceLock::new();
-
-struct SlewTickGuard;
-impl Drop for SlewTickGuard {
-    fn drop(&mut self) {
-        SLEW_IN_TICK.store(false, Ordering::Release);
-    }
-}
-
-#[inline]
-fn slew_plausible_ptr(p: usize) -> bool {
-    (0x1_0000..0x7FFF_FFFF_0000).contains(&p) && (p & 7) == 0
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "system" fn slew_cam_create_entry(_dir: usize, _metadata: u32, _body: usize) -> i32 {
-    core::arch::naked_asm!(
-        "push rsi",
-        "push rdi",
-        "sub rsp, 0x28",
-        "jmp r8",
-    );
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe extern "system" fn slew_cam_create_entry(_dir: usize, _metadata: u32, _body: usize) -> i32 {
-    -1
-}
-
-impl SlewRuntime {
-    #[inline]
-    fn addr(&self, rva: usize) -> usize {
-        self.base + rva
-    }
-
-    unsafe fn invoke_cmd(&self, handler_rva: usize, args: &SlewCmdArgs, result_slots: u32) -> SlewCmdResults {
-        let mut a = args.slots;
-        let mut r = SlewCmdResults([0; 4]);
-        let mut ctx = SlewCmdCtx {
-            args: a.as_mut_ptr(),
-            result: r.0.as_mut_ptr(),
-            arg_count: args.len,
-            result_count: result_slots.min(4),
-        };
-        // SAFETY: handler_rva was byte-verified before installing the detour.
-        let f: extern "system" fn(*mut SlewCmdCtx) = unsafe { std::mem::transmute(self.addr(handler_rva)) };
-        f(&mut ctx);
-        r
-    }
-
-    unsafe fn local_ped(&self) -> usize {
-        // SAFETY: verified global pointer in the mapped title image.
-        unsafe { std::ptr::read_unaligned(self.addr(self.sites.local_player_ped) as *const usize) }
-    }
-
-    unsafe fn cam_director(&self) -> usize {
-        // SAFETY: verified `GetScriptCamDirector()` entry point.
-        let f: extern "system" fn() -> usize =
-            unsafe { std::mem::transmute(self.addr(self.sites.cam_script_director.rva)) };
-        let dir = f();
-        if slew_plausible_ptr(dir) { dir } else { 0 }
-    }
-
-    unsafe fn cam_render_state(&self, dir: usize) -> u32 {
-        // SAFETY: `dir` is a live `camScriptDirector*` returned by `GetScriptCamDirector()`.
-        unsafe { std::ptr::read_unaligned((dir + self.sites.cam_director_render_state_at) as *const u32) }
-    }
-
-    unsafe fn script_locked<R>(&self, f: impl FnOnce() -> R) -> R {
-        let lock = self.addr(self.sites.script_lock);
-        // SAFETY: verified recursive script lock enter/leave entry points.
-        let enter: extern "system" fn(usize) = unsafe { std::mem::transmute(self.addr(self.sites.lock_enter.rva)) };
-        let leave: extern "system" fn(usize) = unsafe { std::mem::transmute(self.addr(self.sites.lock_leave.rva)) };
-        enter(lock);
-        let out = f();
-        leave(lock);
-        out
-    }
-
-    unsafe fn create_script_camera(&self, dir: usize) -> Option<i32> {
-        let body = self.addr(self.sites.cam_script_create.rva + self.sites.cam_script_create_body);
-        let meta = self.sites.cam_default_scripted;
-        // SAFETY: `CAM_SCRIPT_CREATE` prologue + body entry were verified byte-for-byte,
-        // and `slew_cam_create_entry` builds the exact matching stack frame.
-        let handle = unsafe { self.script_locked(|| slew_cam_create_entry(dir, meta, body)) };
-        (handle >= 0).then_some(handle)
-    }
-
-    unsafe fn does_cam_exist(&self, cam: i32) -> bool {
-        if cam < 0 {
-            return false;
-        }
-        let mut a = SlewCmdArgs::new();
-        a.i32(cam);
-        // SAFETY: `(i32 cam) -> bool`.
-        unsafe { self.invoke_cmd(self.sites.does_cam_exist.rva, &a, 1) }.0[0] as u32 != 0
-    }
-
-    unsafe fn set_cam_active(&self, cam: i32, active: bool) {
-        let mut a = SlewCmdArgs::new();
-        a.i32(cam).bool(active);
-        // SAFETY: `(i32 cam, bool)`.
-        unsafe {
-            self.invoke_cmd(self.sites.set_cam_active.rva, &a, 0);
-        }
-    }
-
-    unsafe fn set_cam_fov(&self, cam: i32, fov_deg: f32) {
-        let mut a = SlewCmdArgs::new();
-        a.i32(cam).f32(fov_deg);
-        // SAFETY: `(i32 cam, f32)`.
-        unsafe {
-            self.invoke_cmd(self.sites.set_cam_fov.rva, &a, 0);
-        }
-    }
-
-    unsafe fn set_cam_coord(&self, cam: i32, pos: [f32; 3]) {
-        let mut a = SlewCmdArgs::new();
-        a.i32(cam).vec3(pos);
-        // SAFETY: `(i32 cam, Vec3)`.
-        unsafe {
-            self.invoke_cmd(self.sites.set_cam_coord.rva, &a, 0);
-        }
-    }
-
-    unsafe fn set_cam_rot(&self, cam: i32, rot_rad: [f32; 3]) {
-        const ROT_ORDER: u32 = 2;
-        let mut a = SlewCmdArgs::new();
-        a.i32(cam).vec3(rot_rad).u32(ROT_ORDER).bool(false);
-        // SAFETY: `(i32 cam, Vec3 pitch_roll_yaw_rad, i32 order=2, bool=false) -> bool`.
-        unsafe {
-            self.invoke_cmd(self.sites.set_cam_rot.rva, &a, 1);
-        }
-    }
-
-    unsafe fn start_rendering(&self, dir: usize) {
-        // SAFETY: verified `camBaseDirector::StartRendering(dir, blend_ms=0, ease=1)`.
-        if unsafe { self.cam_render_state(dir) } > 1 {
-            let f: extern "system" fn(usize, u32, u8) =
-                unsafe { std::mem::transmute(self.addr(self.sites.cam_director_start_rendering.rva)) };
-            f(dir, 0, 1);
-        }
-    }
-
-    unsafe fn stop_rendering(&self, dir: usize) {
-        // SAFETY: verified `camBaseDirector::StopRendering(dir, blend_ms=0, ease=1)`.
-        if unsafe { self.cam_render_state(dir) } <= 1 {
-            let f: extern "system" fn(usize, u32, u8) =
-                unsafe { std::mem::transmute(self.addr(self.sites.cam_director_stop_rendering.rva)) };
-            f(dir, 0, 1);
-        }
-    }
-
-    unsafe fn destroy_script_camera(&self, dir: usize, cam: i32) {
-        if cam < 0 {
-            return;
-        }
-        // SAFETY: verified `camScriptDirector::DestroyCamera(dir, handle)`.
-        let f: extern "system" fn(usize, i32) =
-            unsafe { std::mem::transmute(self.addr(self.sites.cam_script_destroy.rva)) };
-        unsafe { self.script_locked(|| f(dir, cam)) };
-    }
-
-    unsafe fn set_streaming_focus(&self, pos: [f32; 3], vel: [f32; 3]) {
-        let p = SlewFloat4([pos[0], pos[1], pos[2], 0.0]);
-        let v = SlewFloat4([vel[0], vel[1], vel[2], 0.0]);
-        // SAFETY: verified `Streaming_SetFocusPosAndVel(const float4*, const float4*)`.
-        let f: extern "system" fn(*const SlewFloat4, *const SlewFloat4) =
-            unsafe { std::mem::transmute(self.addr(self.sites.focus_set_pos.rva)) };
-        f(&p, &v);
-    }
-
-    unsafe fn clear_streaming_focus(&self) {
-        // SAFETY: verified `Streaming_ClearFocus()`.
-        let f: extern "system" fn() =
-            unsafe { std::mem::transmute(self.addr(self.sites.focus_clear.rva)) };
-        f();
-    }
-
-    unsafe fn release_camera_and_focus(&mut self, dir: usize) {
-        if dir != 0 {
-            if self.cam_handle >= 0 && unsafe { self.does_cam_exist(self.cam_handle) } {
-                unsafe {
-                    self.set_cam_active(self.cam_handle, false);
-                    self.stop_rendering(dir);
-                    self.destroy_script_camera(dir, self.cam_handle);
-                }
-            } else {
-                unsafe {
-                    self.stop_rendering(dir);
-                }
-            }
-        }
-        self.cam_handle = -1;
-        self.logged_active = false;
-        unsafe {
-            self.clear_streaming_focus();
-        }
-    }
-
-    fn tick(&mut self) {
-        // SAFETY: all sites were byte-verified before this detour was installed.
-        unsafe {
-            let ped = self.local_ped();
-            let dir = self.cam_director();
-            if !slew_plausible_ptr(ped) || dir == 0 {
-                self.ingame_ticks = 0;
-                self.cam_handle = -1;
-                return;
-            }
-
-            if let Some(poller) = self.trigger.as_mut()
-                && let Some(cmd) = poller.poll_if_due()
-            {
-                match self.live.apply_command(cmd) {
-                    larp_game::slew_cam::SlewTransition::ActivateWholeMap { cfg } => {
-                        self.logged_active = false;
-                        if self.live.take_camera_cut() {
-                                    }
-                        tracing::info!(
-                            speed_mps = cfg.speed_mps,
-                            yaw_dps = cfg.yaw_dps,
-                            "[slew_cam] live_trigger mode=whole_map"
-                        );
-                    }
-                    larp_game::slew_cam::SlewTransition::Deactivate => {
-                        self.release_camera_and_focus(dir);
-                        let _ = self.live.take_camera_cut();
-                                tracing::info!("[slew_cam] live_trigger mode=off");
-                        return;
-                    }
-                    larp_game::slew_cam::SlewTransition::None => {}
-                }
-            }
-
-            let start_delay = self.live.active_cfg().start_delay_frames;
-            if self.ingame_ticks < start_delay {
-                self.ingame_ticks = self.ingame_ticks.saturating_add(1);
-                return;
-            }
-
-            if !self.live.is_active() {
-                return;
-            }
-
-            let cfg = *self.live.active_cfg();
-            if !self.does_cam_exist(self.cam_handle) {
-                let Some(cam) = self.create_script_camera(dir) else {
-                    return;
-                };
-                self.cam_handle = cam;
-                self.set_cam_fov(cam, larp_game::slew_cam::DEFAULT_FOV_DEG);
-                self.set_cam_active(cam, true);
-                self.start_rendering(dir);
-                if !self.logged_active {
-                    self.logged_active = true;
-                    tracing::info!(
-                        cam,
-                        speed_mps = cfg.speed_mps,
-                        yaw_dps = cfg.yaw_dps,
-                        loop_km = format_args!("{:.2}", self.spline.total_length_m() / 1_000.0),
-                        "slew_cam: whole_map camera active (low-altitude no-clip spline + streaming focus)"
-                    );
-                }
-            } else {
-                // Keep scripted rendering engaged if a cutscene or transition tried to release it.
-                self.start_rendering(dir);
-            }
-
-            let sample = self.live.next_sample(self.spline);
-            let active_ticks = self.live.active_ticks();
-
-            if self.live.take_camera_cut() {
-            }
-            self.set_cam_coord(self.cam_handle, sample.pos);
-            self.set_cam_rot(self.cam_handle, sample.rot_rad);
-            self.set_streaming_focus(sample.pos, sample.vel);
-
-            if active_ticks % 300 == 1 {
-                let wp_name = larp_game::slew_cam::WHOLE_MAP_WAYPOINTS
-                    .get(sample.segment)
-                    .map(|w| w.name)
-                    .unwrap_or("unknown");
-                tracing::debug!(
-                    tick = active_ticks,
-                    waypoint = wp_name,
-                    x = format_args!("{:.1}", sample.pos[0]),
-                    y = format_args!("{:.1}", sample.pos[1]),
-                    z = format_args!("{:.1}", sample.pos[2]),
-                    yaw_deg = format_args!("{:.1}", sample.rot_rad[2].to_degrees()),
-                    "slew_cam: whole_map progress"
-                );
-            }
-        }
-    }
-}
-
-extern "system" fn slew_cheat_pad_input_hook() {
-    let orig = SLEW_TICK_ORIG.load(Ordering::Acquire);
-    if orig != 0 {
-        // SAFETY: original `Cheat_ProcessPadInput()` trampoline.
-        let f: extern "system" fn() = unsafe { std::mem::transmute(orig) };
-        f();
-    }
-    if SLEW_IN_TICK
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    let _guard = SlewTickGuard;
-    if let Some(rt) = SLEW_RUNTIME.get() {
-        if let Ok(mut state) = rt.try_lock() {
-            state.tick();
-        }
-    }
-}
-
-/// Strictly opt-in whole-map high-speed flying + spinning camera slew driver
-/// (`LARP_SLEW_CAM=whole_map` and/or `LARP_SLEW_TRIGGER_FILE=<path>`).
-///
-/// When both `LARP_SLEW_CAM` (not `"whole_map"`) and `LARP_SLEW_TRIGGER_FILE`
-/// are unset, returns immediately with zero hooks installed, zero bytes
-/// patched, and zero runtime overhead. Call before the title runs.
-pub fn whole_map_slew(blake3_hex: &str, base: usize) {
-    let boot_cfg = larp_game::slew_cam::SlewCamConfig::from_env();
-    let trigger = larp_game::slew_cam::SlewTriggerPoller::from_env();
-    if boot_cfg.is_none() && trigger.is_none() {
-        return;
-    }
-    let Some(slew) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.slew_cam) else {
-        tracing::warn!("hook: whole-map slew requested (LARP_SLEW_CAM / LARP_SLEW_TRIGGER_FILE) but this build has no verified table; skipping");
-        return;
-    };
-
-    // Verify exact prologue bytes (accepting TLS-patched `mov r64, gs:[0x58]`
-    // where applicable) at EVERY hook and call site BEFORE patching a single byte.
-    for site in slew.verification_sites() {
-        // SAFETY: `blake3_hex` matched the build table for the mapped title image at `base`.
-        let actual = unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, site.bytes.len()) };
-        if !site.matches(actual) {
-            tracing::warn!(
-                "hook: whole-map slew aborted: site {} at title+{:#x} mismatch (got {:02x?}, expected {:02x?}); zero bytes patched",
-                site.name,
-                site.rva,
-                actual,
-                site.bytes
-            );
-            return;
-        }
-    }
-
-    let base_cfg = boot_cfg.unwrap_or_else(larp_game::slew_cam::SlewCamConfig::tuning_from_env);
-    let live = larp_game::slew_cam::SlewLiveState::new(boot_cfg, base_cfg);
-    let trigger_path_log = trigger.as_ref().map(|p| p.path().display().to_string());
-    let spline = larp_game::slew_cam::WholeMapSpline::global();
-    let _ = SLEW_RUNTIME.set(std::sync::Mutex::new(SlewRuntime {
-        base,
-        sites: slew,
-        live,
-        trigger,
-        spline,
-        ingame_ticks: 0,
-        cam_handle: -1,
-        logged_active: false,
-    }));
-
-    // SAFETY: all 17 sites verified above, and no title code runs yet.
-    match unsafe {
-        larp_loader::detour(
-            base + slew.tick_hook.rva,
-            slew.tick_hook.entry,
-            slew.tick_hook.rip_relative,
-            slew_cheat_pad_input_hook as *const () as usize,
-            &SLEW_TICK_ORIG,
-        )
-    } {
-        Ok(()) => tracing::info!(
-            "hook: whole-map slew armed at title+{:#x} (boot_active={}, trigger_file={:?}, speed={:.1} m/s, yaw={:.1} deg/s, delay={} ticks, waypoints={})",
-            slew.tick_hook.rva,
-            boot_cfg.is_some(),
-            trigger_path_log,
-            base_cfg.speed_mps,
-            base_cfg.yaw_dps,
-            base_cfg.start_delay_frames,
-            larp_game::slew_cam::WHOLE_MAP_WAYPOINTS.len(),
-        ),
-        Err(e) => tracing::warn!(
-            "hook: whole-map slew detour at title+{:#x} not placed: {e}",
-            slew.tick_hook.rva
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::map_upscaler_mode;

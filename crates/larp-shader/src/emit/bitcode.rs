@@ -209,7 +209,7 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
@@ -293,6 +293,10 @@ pub(crate) struct Module {
     funcs: Vec<Func>,
     func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
+    /// Single-dword SMEM reads through fixed table entries.
+    pub(super) record_reads: Vec<u32>,
+    /// Shifts from fixed entries in host-adapted descriptor tables.
+    pub(super) table_shifts: Vec<u32>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
@@ -452,6 +456,25 @@ impl Module {
         })
     }
 
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
+    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    #[cfg(test)]
+    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let row = *args.get(2)?;
+            if let Some(r) = self.int_value(row) {
+                return Some((r, None));
+            }
+            let V::Inst(i) = row else { return None };
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+            Some((self.int_value(a)?, Some(b)))
+        }).collect()
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -576,6 +599,43 @@ impl Module {
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
+    }
+
+    /// Upper bound of a dword-aligned SMEM byte offset before simplification.
+    /// Follow only an immediate plus an index times a dword-aligned stride.
+    /// Scalar shifts mask their immediate with 31 in the unsimplified IR.
+    pub(super) fn smem_byte_bound(&self, addr: V) -> Option<u32> {
+        let imm = |v| self.int_k(v).and_then(|(bits, k)| (bits == 32).then_some(k as u32));
+        let parts = |v| {
+            let V::Inst(i) = v else { return None };
+            let Op::Bin(op, a, b) = self.insts[i as usize].op else { return None };
+            Some((op, a, b))
+        };
+        let (base, index) = match parts(addr) {
+            Some((Bin::Add, a, b)) if imm(a).is_some() => (imm(a)?, b),
+            _ => (0, addr),
+        };
+        let (base, index) = match parts(index) {
+            Some((Bin::Add, a, b)) if imm(b).is_some() => (base.checked_add(imm(b)?)?, a),
+            _ => (base, index),
+        };
+        if let Some(k) = imm(index) {
+            return base.checked_add(k).filter(|n| n.is_multiple_of(4));
+        }
+        let (Bin::Mul, a, b) = parts(index)? else { return None };
+        let (stride, element) = if let Some(k) = imm(a) { (k, b) } else { (imm(b)?, a) };
+        if !stride.is_multiple_of(4) || !base.is_multiple_of(4) {
+            return None;
+        }
+        let max = match parts(element)? {
+            (Bin::And, a, b) => imm(a).or_else(|| imm(b))?,
+            (Bin::LShr, _, shift) => {
+                let (Bin::And, k, mask) = parts(shift)? else { return None };
+                u32::MAX.checked_shr(imm(k)? & imm(mask)?)?
+            }
+            _ => return None,
+        };
+        max.checked_mul(stride)?.checked_add(base)
     }
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
@@ -1456,6 +1516,32 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_smem_requires_bounded_aligned_indices() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let x = m.undef(ty);
+        let (zero, shift, mask, stride, offset) = (m.i32(0), m.i32(16), m.i32(31), m.i32(1580), m.i32(828));
+        assert_eq!(m.smem_byte_bound(offset), Some(828));
+        let bits = m.bin(b, Bin::And, shift, mask);
+        let hi = m.bin(b, Bin::LShr, x, bits);
+        let at = m.bin(b, Bin::Mul, hi, stride);
+        let at = m.bin(b, Bin::Add, at, offset);
+        let at = m.bin(b, Bin::Add, zero, at);
+        assert_eq!(m.smem_byte_bound(at), Some(65535 * 1580 + 828));
+        let lo = m.bin(b, Bin::And, mask, x);
+        let at = m.bin(b, Bin::Mul, stride, lo);
+        assert_eq!(m.smem_byte_bound(at), Some(31 * 1580));
+        let unknown = m.bin(b, Bin::Mul, x, stride);
+        let unaligned = m.bin(b, Bin::Mul, hi, mask);
+        let huge = m.i32(0x8000_0000);
+        let wrapping = m.bin(b, Bin::Mul, hi, huge);
+        for v in [x, mask, unknown, unaligned, wrapping] {
+            assert_eq!(m.smem_byte_bound(v), None);
+        }
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {

@@ -902,6 +902,15 @@ enum POOL_FLAGS
     */
     POOL_FLAG_DONT_USE_TIGHT_ALIGNMENT = 0x8,
 
+    /// Larp fixed-size pools can check the budget only when it limits a new heap.
+    POOL_FLAG_DEFER_BUDGET_QUERY = 0x10,
+
+    /// Larp fixed-size pools can create demand heaps outside the pool lock.
+    POOL_FLAG_UNLOCKED_GROWTH = 0x20,
+
+    /// Larp streaming pools can skip an unchanged heap's most recent failed request.
+    POOL_FLAG_CACHE_BLOCK_MISS = 0x40,
+
     // Bit mask to extract only `ALGORITHM` bits from entire set of flags.
     POOL_FLAG_ALGORITHM_MASK = POOL_FLAG_ALGORITHM_LINEAR
 };
@@ -1042,6 +1051,9 @@ public:
 
     /** \brief larp: the completely empty blocks the pool holds now. */
     size_t GetEmptyBlockCount();
+
+    // larp: add one empty block to a fixed-size pool if still below target.
+    bool PrewarmEmptyBlock(size_t TargetEmpty);
 
     /** \brief Begins defragmentation process of the current pool.
 
@@ -1499,6 +1511,9 @@ public:
     become outdated.
     */
     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
+
+    // larp: local counters without a DXGI budget refresh.
+    void GetLocalStatistics(Statistics* pStats) const;
 
     /** \brief Retrieves statistics from current state of the allocator.
 

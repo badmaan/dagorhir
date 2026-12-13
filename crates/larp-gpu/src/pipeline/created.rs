@@ -289,7 +289,16 @@ impl Disk {
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
-    let mut file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    // Keep the catalog's batch durable without a volume-wide cache flush
+    // while the streaming workers are waiting for the same disk.
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .custom_flags(FILE_FLAG_WRITE_THROUGH)
+        .open(path)?;
     file.set_len(whole)?;
     file.seek(SeekFrom::Start(whole))?;
     Ok(file)
@@ -307,12 +316,10 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
         out.flush()?;
         Ok(end)
     });
-    // Discard any unwritten buffer after an error. The next append starts
-    // at the last synced boundary and rewrites the batch from there.
-    let (file, _) = out.into_parts();
-    let end = end?;
-    file.sync_data()?;
-    Ok(end)
+    // Discard unwritten buffered bytes after an error. The next append
+    // starts at the last successful boundary and rewrites that batch.
+    drop(out.into_parts());
+    end
 }
 
 fn write_records<'a>(
@@ -539,6 +546,24 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
+/// Bound speculative reads and task storage independently of the live
+/// catalog reader. A torn tail or a larger file leaves work to normal startup.
+pub(crate) fn warm_containers(run: impl FnOnce(&[&[u8]])) {
+    const MAX_BYTES: usize = 256 << 20;
+    let Some(dir) = super::blobs::dir() else { return };
+    let Some(bytes) = crate::shader_cache::read_limited(&dir.join(SHADERS_FILE), MAX_BYTES) else { return };
+    let Some(records) = bytes.strip_prefix(SHADERS_TAG) else { return };
+    let mut items = Vec::new();
+    let mut at = Reader(records);
+    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
+        if container.is_empty() || container.len() > 1 << 20 || items.len() >= 65_536 {
+            break;
+        }
+        items.push(container);
+    }
+    run(&items);
+}
+
 pub(crate) fn container_bytes() -> Vec<u8> {
     super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
 }
@@ -554,6 +579,11 @@ impl<'a> ListedShaders<'a> {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
         Self(entries)
+    }
+
+    /// Inspect a recipe without retaining shaders skipped by the startup filters.
+    pub(crate) fn container(&self, short: &str) -> &[u8] {
+        self.0.get(short).map_or(&[], |(_, bytes, _)| *bytes)
     }
 
     pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {

@@ -14,7 +14,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -285,6 +285,75 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+fn archive_name(path: &[u16], name: &[u8]) -> bool {
+    let path = path.strip_suffix(&[0]).unwrap_or(path);
+    let filename = path.rsplit(|unit| SEPARATORS.contains(unit)).next().unwrap_or_default();
+    filename.len() == name.len()
+        && filename.iter().zip(name).all(|(&unit, byte)| {
+            u8::try_from(unit).is_ok_and(|value| value.eq_ignore_ascii_case(byte))
+        })
+}
+
+fn shader_archive_open_flags(path: Option<&[u16]>, access: u32, disposition: u32, flags: u32) -> u32 {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_NO_BUFFERING, FILE_FLAG_RANDOM_ACCESS, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, OPEN_EXISTING,
+    };
+
+    let Some(path) = path else { return flags };
+    if !matches!(access, GENERIC_READ | FILE_GENERIC_READ) || disposition != OPEN_EXISTING {
+        return flags;
+    }
+    if !archive_name(path, b"shaders.rpf") {
+        return flags;
+    }
+    static BUFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let buffered = *BUFFERED.get_or_init(|| {
+        std::env::var_os("LARP_SHADER_ARCHIVE_BUFFERED_READS").is_some_and(|value| value == "1")
+    });
+    let next = if buffered {
+        (flags & !(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)) | FILE_FLAG_RANDOM_ACCESS
+    } else {
+        flags
+    };
+    tracing::info!(buffered, flags, host_flags = next, "title shader archive: open");
+    next
+}
+
+/// Only the immutable media archives can use a separately staged copy.
+/// All opens keep the caller's share mode, flags and original fallbacks.
+fn open_media_archive<R>(
+    path: Option<&[u16]>,
+    access: u32,
+    disposition: u32,
+    open: impl FnOnce(*const u16) -> Option<R>,
+) -> Option<R> {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, OPEN_EXISTING};
+    if !matches!(access, GENERIC_READ | FILE_GENERIC_READ) || disposition != OPEN_EXISTING {
+        return None;
+    }
+    let path = path?;
+    let name = [b"movies.rpf" as &[u8], b"audio.rpf"].into_iter().find(|name| archive_name(path, name))?;
+    static MEDIA: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let root = MEDIA.get_or_init(|| std::env::var_os("LARP_MEDIA_ARCHIVE_DIR").map(std::path::PathBuf::from)).as_ref()?;
+    let file = root.join(std::str::from_utf8(name).ok()?);
+    let title = std::ffi::OsString::from_wide(path.strip_suffix(&[0]).unwrap_or(path));
+    let original = std::fs::metadata(title).ok()?;
+    let staged = std::fs::metadata(&file).ok()?;
+    if !staged.is_file() || staged.len() != original.len() || staged.modified().ok()? != original.modified().ok()? {
+        return None;
+    }
+    let wide: Vec<_> = file.as_os_str().encode_wide().chain([0]).collect();
+    let result = open(wide.as_ptr())?;
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: preserve the status of the open across diagnostic logging.
+    let error = unsafe { GetLastError() };
+    tracing::info!(archive = %file.display(), "title media archive: opened staged copy");
+    unsafe { SetLastError(error) };
+    Some(result)
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -295,15 +364,14 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
-        p.ptr(),
-        access,
-        share,
-        security,
-        disposition,
-        flags,
-        template,
-    )
+    let flags = shader_archive_open_flags(p.1.as_deref(), access, disposition, flags);
+    let open = |path| host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+        path, access, share, security, disposition, flags, template,
+    );
+    open_media_archive(p.1.as_deref(), access, disposition, |path| {
+        let handle = open(path);
+        (handle as isize != -1).then_some(handle)
+    }).unwrap_or_else(|| open(p.ptr()))
 }
 
 pub extern "system" fn CreateFileA(
@@ -317,15 +385,14 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
-                p.as_ptr(),
-                access,
-                share,
-                security,
-                disposition,
-                flags,
-                template,
-            )
+            let flags = shader_archive_open_flags(Some(&p), access, disposition, flags);
+            let open = |path| host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+                path, access, share, security, disposition, flags, template,
+            );
+            open_media_archive(Some(&p), access, disposition, |path| {
+                let handle = open(path);
+                (handle as isize != -1).then_some(handle)
+            }).unwrap_or_else(|| open(p.as_ptr()))
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -350,13 +417,13 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
-        p.ptr(),
-        access,
-        share,
-        disposition,
-        params,
-    )
+    let open = |path| host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+        path, access, share, disposition, params,
+    );
+    open_media_archive(p.1.as_deref(), access, disposition, |path| {
+        let handle = open(path);
+        (handle as isize != -1).then_some(handle)
+    }).unwrap_or_else(|| open(p.ptr()))
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {

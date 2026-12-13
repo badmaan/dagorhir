@@ -11,12 +11,23 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter.id(), converter.version(), &[input])
+    }
+
+    /// Same key as [`Self::new`] with the parts concatenated.
+    pub fn from_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        h.update(&version.to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
     }
 
     pub fn to_hex(&self) -> String {
@@ -58,6 +69,19 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        if let Err(error) = self.store(&key, &output) {
+            // A concurrent converter may have published the same key.
+            if !path.is_file() {
+                return Err(error);
+            }
+        }
+        Ok(path)
+    }
+
+    /// Atomically publish an already converted result. Never unlink a
+    /// previous entry, even when repairing a damaged one.
+    pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
+        let path = self.path_for(key);
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
@@ -67,19 +91,14 @@ impl Cache {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        let written = file.write_all(&output);
+        let written = file.write_all(output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            // A concurrent process may have published the same key while we
-            // converted. If the destination now exists, treat it as a hit.
-            if path.is_file() {
-                return Ok(path);
-            }
         }
         published?;
-        Ok(path)
+        Ok(())
     }
 }
 

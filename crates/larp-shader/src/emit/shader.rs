@@ -114,6 +114,9 @@ pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
 pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 
+/// Last safe starting byte for a raw access (see [`Shader::op`]).
+pub(super) const RAW_ACCESS_LIMIT: u32 = 0x7fff_ffc0;
+
 /// The view-heap slot of the raw view of the title memory the card reads
 /// in place (the title's graphics heap), which a table's constants are
 /// read through by offset ([`CONSTANTS_IN_HEAP`]): the first slot past the
@@ -122,6 +125,24 @@ pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
     view_title_limit() + 1
+}
+
+/// Constant buffer views of the heap view's memory, one every
+/// `1 << CONSTANTS_TILE_SHIFT` bytes of it from its start, each of up to
+/// 64 KiB: tile `t` at view-heap slot [`constants_tile_slot`] `+ t`. With
+/// [`super::table_cbv_uldc`], a table's constants in the first
+/// `CONSTANTS_TILES` tiles ([`CONSTANTS_IN_HEAP`] offset below
+/// `CONSTANTS_TILES << (CONSTANTS_TILE_SHIFT - 4)`) are read through the
+/// tile they begin in, from their row in it, where a read stays within the
+/// tile's 64 KiB; any other is read raw.
+pub const CONSTANTS_TILES: u32 = 1 << 14;
+/// Log2 of the bytes between [`CONSTANTS_TILES`] tiles.
+pub const CONSTANTS_TILE_SHIFT: u32 = 15;
+
+/// The view-heap slot of the first [`CONSTANTS_TILES`] tile: past the
+/// heap view, loop report and mesh count report slots.
+pub fn constants_tile_slot() -> u32 {
+    heap_view_slot() + 3
 }
 
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
@@ -256,6 +277,19 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of root constants at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10a;
+/// The final host word at entry `dword` of the view table at root `slot`.
+pub const USER_TABLE_ENTRY: u32 = 0x10b;
+/// Byte bias of the same final word, after the host adapts the view.
+pub const USER_TABLE_SHIFT: u32 = 0x10c;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -320,6 +354,9 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    if let Some(profile) = super::OFFLINE.get() {
+        return profile.view_heap_limit;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -336,6 +373,9 @@ pub fn set_view_title_limit(null_slot: u32) {
 
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
+    if let Some(profile) = super::OFFLINE.get() {
+        return profile.view_title_limit;
+    }
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -532,7 +572,7 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_ACCESS_LIMIT };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
@@ -745,7 +785,7 @@ impl Shader {
         props: (u32, u32),
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = view_heap_limit();
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -856,7 +896,8 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = (super::shader_opt() | super::lighting_opt_passes(super::by_hash::current_hash()))
+            & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

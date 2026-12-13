@@ -317,9 +317,32 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
+/// NvAPI resolves an installation's effective profile from its executable path.
+pub fn own_executable_key() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    let path = path.to_str()?;
+    let key = match path.strip_prefix(r"\\?\") {
+        Some(tail) if !tail.split('\\').any(|part| part.ends_with(['.', ' '])) => {
+            match tail.strip_prefix(r"UNC\") {
+                Some(unc) => format!(r"\\{unc}"),
+                None if tail.as_bytes().get(1) == Some(&b':') => tail.to_owned(),
+                None => return None,
+            }
+        }
+        Some(_) => return None,
+        None => path.to_owned(),
+    };
+    (key.encode_utf16().count() < UNICODE_LEN).then_some(key)
+}
+
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
-    for exe in exes {
+    let own = own_executable_key();
+    let keys = own.as_deref().into_iter().chain(exes.iter().map(String::as_str)).chain(std::iter::once("larp.exe"));
+    for exe in keys {
+        if exe.contains('\0') || exe.encode_utf16().count() >= UNICODE_LEN {
+            bail!("executable lookup key does not fit the driver string");
+        }
         match drs.profile_of(exe)? {
             Some((handle, name)) => {
                 println!(

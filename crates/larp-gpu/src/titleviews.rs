@@ -103,16 +103,26 @@ impl Views {
     }
 
     fn aliases_of_block_inner(&self, block: usize, use_interval: bool) -> Vec<usize> {
-        let Some((&base, &(_, section, offset))) = self.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
-        else {
+        let Some((base, (_, section, offset))) = self.view_at(block) else {
             return Vec::new();
         };
-        let sec_off = offset + (block - base) as u64;
+        let mut out = Vec::new();
+        self.block_aliases(block, section, offset + (block - base) as u64, use_interval, &mut out);
+        out
+    }
+
+    fn view_at(&self, block: usize) -> Option<(usize, (usize, usize, u64))> {
+        self.views.range(..=block).next_back()
+            .filter(|(base, view)| **base + view.0 > block)
+            .map(|(&base, &view)| (base, view))
+    }
+
+    fn block_aliases(&self, block: usize, section: usize, sec_off: u64, use_interval: bool, out: &mut Vec<usize>) {
+        out.clear();
         if use_interval {
             let Some(list) = self.by_section.get(&section) else {
-                return Vec::new();
+                return;
             };
-            let mut out = Vec::new();
             for &(v_at, v_off, v_end) in list {
                 if sec_off >= v_off && sec_off < v_end {
                     let delta = sec_off - v_off;
@@ -128,13 +138,26 @@ impl Views {
                 out.sort_unstable();
                 out.dedup();
             }
-            return out;
+            return;
         }
-        let key = (section, sec_off);
-        self.by_bytes
-            .get(&key)
-            .map(|set| set.iter().copied().filter(|&a| a != block).collect())
-            .unwrap_or_default()
+        if let Some(set) = self.by_bytes.get(&(section, sec_off)) {
+            out.extend(set.iter().copied().filter(|&addr| addr != block));
+        }
+    }
+
+    fn range_aliases(&self, at: usize, len: usize, fewer_than: usize, mut each: impl FnMut(usize)) {
+        let mut view = None;
+        let mut aliases = Vec::new();
+        for block in (at / ALIAS_BLOCK..at.saturating_add(len).div_ceil(ALIAS_BLOCK)).map(|b| b * ALIAS_BLOCK) {
+            if !view.is_some_and(|(base, (bytes, _, _))| base <= block && base + bytes > block) {
+                view = self.view_at(block);
+            }
+            let Some((base, (_, section, offset))) = view else { continue };
+            self.block_aliases(block, section, offset + (block - base) as u64, interval_opt_enabled(), &mut aliases);
+            if aliases.len() < fewer_than {
+                aliases.iter().copied().for_each(&mut each);
+            }
+        }
     }
 }
 
@@ -143,6 +166,12 @@ impl Views {
 pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
     let v = views();
     v.aliases_of_block_inner(block, interval_opt_enabled())
+}
+
+/// Visits the aliases of a newly mapped view under one lock, with the
+/// same per-block alias limit as the guard's single-block query.
+pub(crate) fn aliases_of_range(at: usize, len: usize, fewer_than: usize, each: impl FnMut(usize)) {
+    views().range_aliases(at, len, fewer_than, each);
 }
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
@@ -199,6 +228,28 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aliases_of_a_range_match_its_blocks() {
+        let mut views = Views::new();
+        let b = ALIAS_BLOCK;
+        views.insert_view(4 * b, 4 * b, 1, 0, true);
+        views.insert_view(10 * b, 3 * b, 1, b as u64, true);
+        views.insert_view(15 * b, 2 * b, 1, b as u64, true);
+        views.insert_view(20 * b, b, 2, 0, true);
+        for (at, len) in [(4 * b, 4 * b), (4 * b + 10, 17 * b), (8 * b, 8 * b)] {
+            for limit in [1, 2, 3] {
+                let expected: Vec<_> = (at / b..(at + len).div_ceil(b))
+                    .map(|block| views.aliases_of_block_inner(block * b, true))
+                    .filter(|aliases| aliases.len() < limit)
+                    .flatten()
+                    .collect();
+                let mut actual = Vec::new();
+                views.range_aliases(at, len, limit, |alias| actual.push(alias));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn interval_index_matches_legacy_by_bytes() {

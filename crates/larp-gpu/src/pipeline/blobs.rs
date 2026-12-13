@@ -49,6 +49,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+mod early;
+pub(crate) use early::start as start_early_index;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -109,7 +112,35 @@ fn scan_on_disk_blobs(dir: &Path) -> HashSet<String> {
     let Ok(buckets) = std::fs::read_dir(dir) else {
         return blobs;
     };
-    for bucket in buckets.flatten() {
+    let buckets: Vec<_> = buckets.flatten().collect();
+    if std::env::var_os("LARP_PIPELINE_BLOB_INDEX_PARALLEL").is_some_and(|value| value == "1")
+        && buckets.len() >= 16
+        && std::thread::available_parallelism().is_ok_and(|threads| threads.get() >= 4)
+    {
+        const WORKERS: usize = 4;
+        return std::thread::scope(|scope| {
+            let mut tasks = Vec::with_capacity(WORKERS - 1);
+            let mut partitions = buckets.chunks(buckets.len().div_ceil(WORKERS));
+            let first = partitions.next().expect("the parallel index has buckets");
+            for partition in partitions {
+                match std::thread::Builder::new().spawn_scoped(scope, move || scan_blob_buckets(partition)) {
+                    Ok(task) => tasks.push(task),
+                    Err(_) => blobs.extend(scan_blob_buckets(partition)),
+                }
+            }
+            blobs.extend(scan_blob_buckets(first));
+            for task in tasks {
+                blobs.extend(task.join().expect("a pipeline blob index worker panicked"));
+            }
+            blobs
+        });
+    }
+    scan_blob_buckets(&buckets)
+}
+
+fn scan_blob_buckets(buckets: &[std::fs::DirEntry]) -> HashSet<String> {
+    let mut blobs = HashSet::new();
+    for bucket in buckets {
         let bucket_name = bucket.file_name();
         let Some(prefix) = bucket_name.to_str() else {
             continue;
@@ -161,6 +192,29 @@ fn load_cached_keys(dir: &Path, on_disk_blobs: &HashSet<String>) -> HashSet<Stri
     keys
 }
 
+fn native_entries(root: &Path, identity: WindowsIdentity) -> PathBuf {
+    let adapter = blake3::Hash::from_bytes(identity.adapter);
+    let mode = if identity.pix { "pix" } else { "plain" };
+    root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
+}
+
+struct Index {
+    blobs: HashSet<String>,
+    keys: HashSet<String>,
+    scan_ms: u64,
+    total_ms: u64,
+}
+
+impl Index {
+    fn read(dir: &Path) -> Self {
+        let began = Instant::now();
+        let blobs = scan_on_disk_blobs(dir);
+        let scan_ms = began.elapsed().as_millis() as u64;
+        let keys = load_cached_keys(dir, &blobs);
+        Self { blobs, keys, scan_ms, total_ms: began.elapsed().as_millis() as u64 }
+    }
+}
+
 struct Store {
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
@@ -175,20 +229,19 @@ struct Store {
 impl Store {
     fn new(root: &Path, scope: Scope<'_>) -> Self {
         let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
-            }
+            Scope::NativeWindows(Some(identity)) => Some(native_entries(root, identity)),
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
+        let early = early::take(entries.as_deref());
         let (on_disk_blobs, cached_keys) = match &entries {
             Some(dir) => {
-                let blobs = scan_on_disk_blobs(dir);
-                let keys = load_cached_keys(dir, &blobs);
+                let overlap = early.is_some();
+                let Index { blobs, keys, scan_ms, total_ms } = early.unwrap_or_else(|| Index::read(dir));
+                tracing::info!(blobs = blobs.len(), keys = keys.len(), scan_ms, total_ms, overlap,
+                    "pipeline blobs: disk index ready");
                 (blobs, keys)
             }
             None => (HashSet::new(), HashSet::new()),
@@ -259,6 +312,14 @@ pub(crate) fn cached_key_count() -> usize {
     store().map_or(0, Store::cached_key_count)
 }
 
+
+pub(super) fn scoped_entries() -> Option<&'static Path> {
+    store()?.entries.as_deref()
+}
+
+pub(super) fn manifest_blob_exists(name: &str) -> bool {
+    store().is_some_and(|store| store.on_disk_blobs.read().unwrap_or_else(|error| error.into_inner()).contains(name))
+}
 
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
@@ -375,6 +436,7 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+    super::manifest::save();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -459,6 +521,10 @@ fn pipeline_key_now() -> String {
 /// The pipeline this thread is making ([`label`]).
 fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
+}
+
+fn note_manifest(name: &str) {
+    PIPELINE_KEY.with(|key| super::manifest::note(&key.borrow(), name, super::samplers::run_own()));
 }
 
 /// A creation of this thread, listed in [`CALLS`] until dropped.
@@ -713,6 +779,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+        note_manifest(name);
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -737,6 +804,7 @@ fn pipeline_in<T>(
                     LOADED.fetch_add(1, Relaxed);
                     if let Some(store) = store {
                         store.record_key(&pipeline_key_now(), name);
+                        note_manifest(name);
                     }
                     crate::host::trail(|| {
                         format!(
@@ -777,6 +845,7 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
+        super::make::compiling();
         let _call = call("make", name);
         create(None)?
     };
@@ -835,6 +904,7 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     store.note_blob_name(name);
+    note_manifest(name);
     store.record_key(&pipeline_key_now(), name);
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
@@ -966,7 +1036,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::manifest::dirty() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);

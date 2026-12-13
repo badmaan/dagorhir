@@ -168,7 +168,7 @@ impl FixedRing {
         }
     }
 
-    fn take_ready_into(&mut self, frame: u64, started: u64, finished: u64, ready: &mut Vec<u64>) -> (u64, u64) {
+    fn take_bounded(&mut self, frame: u64, started: u64, finished: u64, ready: &mut Vec<u64>, cap: usize) -> (u64, u64) {
         ready.clear();
         if self.is_empty() {
             return (0, 0);
@@ -185,7 +185,7 @@ impl FixedRing {
         let mut waited_frames = 0u64;
         while let Some(&w) = self.front() {
             let over = self.total_len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if ready.len() == cap || !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
@@ -257,8 +257,12 @@ impl Queue {
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
     /// entries whose wait is over (or that exceed `LIMIT`).
     fn take_ready_into(&mut self, frame: u64, started: u64, finished: u64, ready: &mut Vec<u64>) -> (u64, u64) {
+        self.take_bounded(frame, started, finished, ready, usize::MAX)
+    }
+
+    fn take_bounded(&mut self, frame: u64, started: u64, finished: u64, ready: &mut Vec<u64>, cap: usize) -> (u64, u64) {
         if let Some(r) = &mut self.ring {
-            return r.take_ready_into(frame, started, finished, ready);
+            return r.take_bounded(frame, started, finished, ready, cap);
         }
         ready.clear();
         if self.entries.is_empty() {
@@ -277,7 +281,7 @@ impl Queue {
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if ready.len() == cap || !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
@@ -328,6 +332,116 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 
+/// Bound the additional slots held back by the worker, including its
+/// active batch. Emergency returns still run synchronously.
+const ASYNC_LIMIT: usize = 8192;
+type PublishBatch = (usize, Vec<u64>);
+
+struct ReadyPublication {
+    tx: std::sync::mpsc::SyncSender<PublishBatch>,
+    pending: &'static AtomicUsize,
+}
+
+impl ReadyPublication {
+    fn start() -> Option<Self> {
+        static PENDING: AtomicUsize = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PublishBatch>(8);
+        std::thread::Builder::new().name("larp-slotfree".into()).spawn(move || {
+            larp_tracy::thread_name("larp-slotfree");
+            while let Ok((push, slots)) = rx.recv() {
+                let _zone = larp_tracy::zone!("slotfree: publish on worker", "count={}", slots.len());
+                publish(push, &slots, true);
+                PENDING.fetch_sub(slots.len(), Relaxed);
+            }
+        }).ok()?;
+        Some(Self { tx, pending: &PENDING })
+    }
+
+    fn try_send(&self, push: usize, ready: &[u64]) -> bool {
+        let count = ready.len();
+        if self.pending.fetch_update(Relaxed, Relaxed, |pending| {
+            let total = pending + count;
+            (total <= ASYNC_LIMIT).then_some(total)
+        }).is_err() {
+            return false;
+        }
+        if self.tx.try_send((push, ready.to_vec())).is_err() {
+            self.pending.fetch_sub(count, Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+static PUBLICATION: std::sync::OnceLock<Option<ReadyPublication>> = std::sync::OnceLock::new();
+
+/// A single consumer takes a ready prefix straight from the original FIFO.
+/// A frame change makes new slots eligible for stamps. A completed flight
+/// makes stamped slots eligible for return. Thread::unpark coalesces bursts
+/// and retains the wake when it races the consumer going back to sleep.
+struct Recycler(std::thread::Thread);
+static RECYCLER: std::sync::OnceLock<Recycler> = std::sync::OnceLock::new();
+static NEXT_FINISH: AtomicU64 = AtomicU64::new(u64::MAX);
+
+impl Recycler {
+    fn start() -> Option<Self> {
+        let worker = std::thread::Builder::new().name("larp-slotfree".into()).spawn(|| {
+            larp_tracy::thread_name("larp-slotfree");
+            let mut ready = Vec::with_capacity(4096);
+            loop {
+                std::thread::park();
+                let push = PUSH.load(Acquire);
+                if push == 0 { continue; }
+                let (early, waited) = {
+                    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let out = q.take_bounded(
+                        crate::frame::current(), crate::host::started(), crate::host::finished(),
+                        &mut ready, ASYNC_LIMIT,
+                    );
+                    HAS_WAITING.store(!q.is_empty(), Release);
+                    let first = match &q.ring {
+                        Some(r) => r.front(),
+                        None => q.entries.front(),
+                    };
+                    let stamp = first.map_or(0, |w| w.stamp);
+                    NEXT_FINISH.store(if stamp == 0 { u64::MAX } else { stamp }, Release);
+                    out
+                };
+                // The completion and this recheck each publish before
+                // observing the other side. A racing landing cannot miss
+                // both the stamp and this second read of FINISHED.
+                completed();
+                if !ready.is_empty() {
+                    let _zone = larp_tracy::zone!("slotfree: recycle on completion");
+                    finish_send(push, &ready, early, waited);
+                    ready.clear();
+                }
+            }
+        }).ok()?;
+        Some(Self(worker.thread().clone()))
+    }
+}
+
+pub(crate) fn frame_begun() {
+    if let Some(worker) = RECYCLER.get() {
+        worker.0.unpark();
+    }
+}
+
+/// Called after FINISHED is published. Do not take locks on a signaling
+/// thread or return a slot directly from it.
+pub(crate) fn completed() {
+    if let Some(worker) = RECYCLER.get() {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let next = NEXT_FINISH.load(Acquire);
+        if next != u64::MAX && crate::host::finished() >= next
+            && NEXT_FINISH.compare_exchange(next, u64::MAX, Acquire, Relaxed).is_ok()
+        {
+            worker.0.unpark();
+        }
+    }
+}
+
 /// Diagnostics: whether the slot at `slot` (its record's address) waits
 /// here for its push.
 #[cfg(feature = "diagnostics")]
@@ -337,7 +451,15 @@ pub(crate) fn waits(slot: u64) -> bool {
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
-    PUSH.store(push, Relaxed);
+    if !cfg!(feature = "diagnostics")
+        && std::env::var_os("LARP_SLOTFREE_AT_ORIGIN").is_none_or(|v| v == "1")
+        && let Some(worker) = Recycler::start()
+    {
+        let _ = RECYCLER.set(worker);
+    } else if std::env::var_os("LARP_SLOTFREE_ASYNC_PUBLISH").is_some_and(|value| value == "1") {
+        let _ = PUBLICATION.get_or_init(ReadyPublication::start);
+    }
+    PUSH.store(push, Release);
 }
 
 /// Whether the `desc_view_pool_free` detour is installed and holding freed
@@ -376,7 +498,9 @@ pub fn defer(slot: u64) {
             let frame = crate::frame::current();
             q.push(slot, frame);
             MOST.fetch_max(q.len() as u64, Relaxed);
-            let out = if push != 0 {
+            // The worker owns at most ASYNC_LIMIT detached slots. Back
+            // pressure and emergency returns stay synchronous.
+            let out = if push != 0 && (RECYCLER.get().is_none() || q.len() >= LIMIT - ASYNC_LIMIT) {
                 let (started, finished) = (crate::host::started(), crate::host::finished());
                 q.take_ready_into(frame, started, finished, &mut ready)
             } else {
@@ -413,6 +537,9 @@ pub(crate) fn send() {
                 HAS_WAITING.store(false, Release);
                 return;
             }
+            if RECYCLER.get().is_some() && q.len() < LIMIT - ASYNC_LIMIT {
+                return;
+            }
             let frame = crate::frame::current();
             let (started, finished) = (crate::host::started(), crate::host::finished());
             let out = q.take_ready_into(frame, started, finished, &mut ready);
@@ -442,6 +569,13 @@ fn finish_send(push: usize, ready: &[u64], early: u64, waited_frames: u64) {
     if ready.is_empty() {
         return;
     }
+    if early == 0 && PUBLICATION.get().and_then(Option::as_ref).is_some_and(|worker| worker.try_send(push, ready)) {
+        return;
+    }
+    publish(push, ready, early == 0);
+}
+
+fn publish(push: usize, ready: &[u64], all_finished: bool) {
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
     #[cfg(feature = "diagnostics")]
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -453,13 +587,72 @@ fn finish_send(push: usize, ready: &[u64], early: u64, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for &slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
-        push(slot);
+    let _zone = larp_tracy::zone!("slotfree: publish ready slots");
+    let trace = trace_publish();
+    let publish = |slot| {
+        {
+            let _zone = trace.then(|| larp_tracy::zone!("slotfree: clear host descriptor"));
+            crate::descriptor::view_slot_returning(slot);
+        }
+        {
+            let _zone = trace.then(|| larp_tracy::zone!("slotfree: push title free slot"));
+            push(slot);
+        }
+    };
+    static COALESCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static GROUPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let coalesce = *COALESCE.get_or_init(|| {
+        std::env::var_os("LARP_SLOTFREE_COALESCE").is_none_or(|v| v == "1")
+    });
+    if all_finished && !trace && !cfg!(feature = "diagnostics") && ready.len() >= 16
+        && (coalesce || *GROUPED.get_or_init(|| std::env::var_os("LARP_SLOTFREE_GROUPED").is_some_and(|v| v == "1")))
+    {
+        let mut grouped = 0;
+        for slots in ready.chunks(crate::descriptor::RETURN_GROUP) {
+            let cleared = if coalesce {
+                crate::texevents::return_finished_group(slots)
+            } else {
+                crate::texevents::returning_in_batch(slots, |_| {});
+                crate::descriptor::return_finished(slots, None)
+            };
+            if cleared {
+                grouped += slots.len();
+                for &slot in slots {
+                    push(slot);
+                }
+            } else {
+                for &slot in slots {
+                    publish(slot);
+                }
+            }
+        }
+        _zone.text(format_args!("count={} grouped={grouped}", ready.len()));
+        return;
     }
+    _zone.text(format_args!("count={}", ready.len()));
+    static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if all_finished && !trace && ready.len() >= 16 && *BATCH.get_or_init(|| {
+        std::env::var_os("LARP_SLOTFREE_BATCH_TEXTURE_HOLDS").is_some_and(|value| value == "1")
+    }) {
+        crate::texevents::returning_in_batch(ready, publish);
+    } else {
+        for &slot in ready {
+            // End the hold before returning the slot to the title's pool.
+            {
+                let _zone = trace.then(|| larp_tracy::zone!("slotfree: end texture hold"));
+                crate::texevents::slot_returning(slot);
+            }
+            publish(slot);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn trace_publish() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    larp_tracy::ON && *ON.get_or_init(|| {
+        std::env::var_os("LARP_TRACY_SLOTFREE").is_some_and(|value| value == "1")
+    })
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -522,7 +715,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
+        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -591,6 +784,34 @@ mod tests {
             q.pop_front();
         }
         (ready, early, waited_frames)
+    }
+
+    #[test]
+    fn bounded_returns_keep_stamp_across_a_partial_drain() {
+        for ring in [false, true] {
+            let mut q = Queue::new();
+            if ring {
+                q.ring = Some(FixedRing::new());
+            }
+            for slot in 0..20 {
+                let w = Waiting { slot, frame: 7, stamp: 0 };
+                match &mut q.ring {
+                    None => q.entries.push_back(w),
+                    Some(r) => r.push(slot, 7),
+                }
+            }
+            let mut out = Vec::new();
+            q.take_bounded(9, 51, 51, &mut out, 8);
+            assert!(out.is_empty());
+            q.take_bounded(10, 56, 55, &mut out, 8);
+            assert!(out.is_empty());
+            for start in [0, 8, 16] {
+                let (early, waited) = q.take_bounded(11, 99, 56, &mut out, 8);
+                assert_eq!(out, (start..(start + 8).min(20)).collect::<Vec<_>>());
+                assert_eq!((early, waited), (0, out.len() as u64 * 4));
+            }
+            assert!(q.is_empty());
+        }
     }
 
     #[test]

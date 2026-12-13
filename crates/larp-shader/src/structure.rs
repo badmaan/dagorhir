@@ -600,18 +600,39 @@ pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
     from: Map<Bool, Bool>,
-    /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
-    /// this one imported back into it.
+    /// Diagnostics builds and programs using a profiled order import each
+    /// result back into the original table to check equivalence.
     back: Option<(Bools, Map<Bool, Bool>)>,
 }
 
 impl Reordered {
-    /// An empty table over the atoms of `of`.
-    pub(crate) fn new(of: &Bools) -> Self {
+    /// The normal order puts the last atom first. A profiled interval may
+    /// use another permutation of the same variables. This only changes the
+    /// factorization of the lane condition, never its set of satisfying lanes.
+    pub(crate) fn new(of: &Bools, order: Option<(usize, usize, &[u16])>) -> Self {
+        let mut b = of.reversed();
+        let mut back = None;
+        if let Some((count, first, keys)) = order
+            && of.atoms.len() == count
+            && first <= count
+            && keys.len() <= count - first
+            && keys.iter().enumerate().all(|(i, v)| {
+                (first..first + keys.len()).contains(&usize::from(*v)) && !keys[..i].contains(v)
+            })
+        {
+            back = Some((of.same_nodes(), Map::default()));
+            let start = count - first - keys.len();
+            for (slot, &v) in keys.iter().enumerate() {
+                let i = start + slot;
+                b.atoms[i] = of.atoms[usize::from(v)];
+                b.born[i] = of.born[usize::from(v)];
+                b.ids.insert(b.atoms[i], i as u32);
+            }
+        }
         Reordered {
-            b: of.reversed(),
+            b,
             from: Map::default(),
-            back: None,
+            back,
         }
     }
 
@@ -622,14 +643,14 @@ impl Reordered {
         if self.b.overflowed() {
             return None;
         }
-        if cfg!(feature = "diagnostics") {
+        if self.back.is_some() || cfg!(feature = "diagnostics") {
             let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Map::default()));
             let again = back.import(&self.b, r, memo);
-            // (a copy too full to finish proves nothing either way)
-            assert!(
-                back.overflowed() || again == x,
-                "a lane boolean reordered for lowering is another function"
-            );
+            if back.overflowed() || again != x {
+                // No proof, so use the existing path through the original node.
+                debug_assert!(back.overflowed() || again == x);
+                return None;
+            }
         }
         Some(r)
     }
@@ -637,6 +658,42 @@ impl Reordered {
     /// [`Bools::node`] of a node of this table.
     pub(crate) fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         self.b.node(b)
+    }
+}
+
+#[test]
+fn profiled_order_preserves_masks_and_rejects_bad_intervals() {
+    let mut of = Bools::new();
+    let vars: Vec<_> = (0..8).map(|i| of.atom(Atom::Lane(Value(i)), i as usize)).collect();
+    let mut roots = vars.clone();
+    let mut seed = 5u32;
+    for _ in 0..256 {
+        let mut pick = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            roots[seed as usize % roots.len()]
+        };
+        let result = of.ite(pick(), pick(), pick());
+        roots.push(result);
+    }
+    let mut custom = Reordered::new(&of, Some((8, 2, &[3, 5, 2, 4])));
+    assert!(custom.back.is_some());
+    let eval = |b: &Bools, mut v: Bool, mask: u32| {
+        while let Some((a, lo, hi)) = b.node(v) {
+            let Atom::Lane(Value(i)) = a else { unreachable!() };
+            v = if mask & (1 << i) != 0 { hi } else { lo };
+        }
+        v
+    };
+    for root in roots {
+        let new = custom.import(&of, root).unwrap();
+        for mask in 0..256 {
+            assert_eq!(eval(&of, root, mask), eval(&custom.b, new, mask));
+        }
+    }
+    for key in [(7, 1, [2, 1]), (8, 1, [1, 1]), (8, 7, [8, 7]), (8, 1, [3, 2])] {
+        let rejected = Reordered::new(&of, Some((key.0, key.1, &key.2)));
+        assert!(rejected.back.is_none());
+        assert_eq!(rejected.b.atoms, of.reversed().atoms);
     }
 }
 

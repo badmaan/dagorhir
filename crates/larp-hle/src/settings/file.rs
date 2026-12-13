@@ -222,7 +222,7 @@ pub(super) fn default_text() -> String {
          \n\
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
-         ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
+         ; Values: default (automatic), off, on. Restart to apply. LARP_KEEP_GRAPHICS_PIPELINES overrides this choice.\n\
          keep_graphics_pipelines = default\n",
     );
     out

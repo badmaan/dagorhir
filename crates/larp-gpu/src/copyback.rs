@@ -117,7 +117,7 @@ fn add(i: usize, n: u64) {
 /// The mode of the title's lock this Map of texture `resource` serves, if
 /// `out` is that lock. `tex_lock` 0x145121690 maps a texture with Map
 /// (sub 0, the subresource's range, out = the lock itself: `r9 = rsi =
-/// lock` at 0x145121863), so `out` is a `rage_tex_lock` whose +0x30 is the
+/// lock` at 0x145121863), so `out` is a `tex_lock` whose +0x30 is the
 /// title's texture, whose +0x20 is this resource, and whose +0x3C is the
 /// mode the caller set (1 read, 2 write, 3 read-write, 4 discard, 5
 /// no-overwrite) [V]. Anything else has no mode here (`None`).

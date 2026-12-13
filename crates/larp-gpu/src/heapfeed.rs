@@ -60,6 +60,15 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod final_writes;
+pub(crate) use final_writes::packed as pack_lane_writes;
+mod prestage;
+mod stitch;
+
+pub(crate) fn prestage_enabled() -> bool {
+    prestage::enabled()
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -115,6 +124,8 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {
+    // Create the optional helper before any title lane or range lock.
+    let _ = writeback_worker();
     HOOKED.store(true, Ordering::Relaxed);
 }
 
@@ -192,6 +203,386 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Its place among all copies queued, given once its bytes are taken
+    /// ([`SEQ`]): copies go to the card in this order.
+    pub(crate) seq: u64,
+}
+
+/// The order of copies queued by every thread ([`Queued::seq`]).
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A hint for deciding whether to take a second cut during submission.
+/// The locked drain still chooses its own cutoff, including for the tail.
+pub(crate) fn snapshot_count() -> u64 {
+    SEQ.load(Ordering::Relaxed)
+}
+
+fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Locks over the heap's bytes by 64 KiB stripe (a stripe's index modulo
+/// their count): taking a range's bytes and its [`Queued::seq`] is one step
+/// under the locks of every stripe it touches ([`take_ordered`]), so of two
+/// threads taking the same bytes the later bytes get the later number, on
+/// lanes and the feed's own path alike. Normally innermost. With open
+/// lanes the only blocking order is stripe(s) then the publishing lane.
+const ORDER_STRIPES: usize = 64;
+const ORDER_SHIFT: u32 = 16;
+static ORDER: [Mutex<()>; ORDER_STRIPES] = [const { Mutex::new(()) }; ORDER_STRIPES];
+
+/// Only offer large title write-backs. All other snapshots, direct heap
+/// writes and diagnostics retain their original single-thread copy.
+const WRITEBACK_MIN: usize = 1 << 20;
+
+struct WritebackTail {
+    src: usize,
+    dst: usize,
+    len: usize,
+    result: Arc<Mutex<Option<bool>>>,
+}
+
+/// The lane, its staging allocation and all ORDER locks must outlive
+/// writes by the helper, even if the caller unwinds. None means the offer
+/// is still open. Holding this lock claims exclusive access to the tail.
+/// Closing an unclaimed offer prevents any later access to its pointers.
+struct WritebackJoin(Arc<Mutex<Option<bool>>>);
+
+impl WritebackJoin {
+    fn finish(&self) -> Option<bool> {
+        let mut result = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let done = *result;
+        result.get_or_insert(false);
+        done
+    }
+}
+
+impl Drop for WritebackJoin {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+fn writeback_worker() -> Option<&'static std::sync::mpsc::SyncSender<WritebackTail>> {
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<WritebackTail>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        if cfg!(feature = "diagnostics") || !crate::safecopy::r422_dirty_opt_enabled()
+            || !std::env::var_os("LARP_HEAP_WRITEBACK_SPLIT").is_some_and(|v| v == "1")
+        {
+            return None;
+        }
+        // Never queue work behind a busy thread. An idle worker sleeps.
+        let (send, recv) = std::sync::mpsc::sync_channel::<WritebackTail>(0);
+        std::thread::Builder::new().name("larp-writeback".into()).spawn(move || {
+            larp_tracy::thread_name("larp-writeback");
+            for tail in recv {
+                let mut result = tail.result.lock().unwrap_or_else(|e| e.into_inner());
+                if result.is_none() {
+                    let _zone = larp_tracy::zone!("heap feed: writeback helper");
+                    // This copy issues its own store fence before release.
+                    *result = Some(crate::safecopy::copy_known_wc(tail.src as *const u8, tail.dst as *mut u8, tail.len));
+                }
+            }
+        }).ok()?;
+        Some(send)
+    }).as_ref()
+}
+
+fn writeback_copy(src: usize, dst: *mut u8, len: usize) {
+    debug_assert!(len >= WRITEBACK_MIN);
+    let zone = larp_tracy::zone!("heap feed: writeback copy");
+    let mut split = false;
+    if let Some(send) = writeback_worker() {
+        // Cache-line-aligned boundary, no overlapping stores, even with
+        // the unaligned head and tail handling in copy_known_wc.
+        let middle = len / 2 - ((dst as usize + len / 2) & 63);
+        let join = WritebackJoin(Arc::new(Mutex::new(None)));
+        let tail = WritebackTail {
+            src: src + middle, dst: dst as usize + middle, len: len - middle, result: join.0.clone(),
+        };
+        if send.try_send(tail).is_ok() {
+            let first = crate::safecopy::copy_known_wc(src as *const u8, dst, middle);
+            let second = match join.finish() {
+                Some(done) => {
+                    split = true;
+                    done
+                }
+                // The helper didn't run before the local half finished.
+                None => crate::safecopy::copy_known_wc((src + middle) as *const u8, dst.wrapping_add(middle), len - middle),
+            };
+            if first && second {
+                zone.text(format_args!("{len} {split}"));
+                return;
+            }
+            // A fault on either side requires the original whole-range
+            // fallback, including zeroing the entire range on failure.
+        }
+    }
+    take(src, dst, len);
+    zone.text(format_args!("{len} fallback"));
+}
+
+/// [`take`] and [`next_seq`] as one step for the bytes `[src, src + len)`.
+fn take_ordered(src: usize, dst: *mut u8, len: usize) -> u64 {
+    ordered(src, len, || take(src, dst, len))
+}
+
+fn ordered(src: usize, len: usize, read: impl FnOnce()) -> u64 {
+    with_ordered(src, len, || {
+        read();
+        next_seq()
+    })
+}
+
+fn open_lanes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_HEAP_OPEN_LANES").is_none_or(|v| v == "1")
+            && !prestage::enabled() && !batch_releases()
+    })
+}
+
+mod source_order;
+
+fn with_ordered<R>(src: usize, len: usize, read: impl FnOnce() -> R) -> R {
+    if let Some(order) = source_order::active() {
+        return order.snapshot(src, len, read);
+    }
+    let first = src >> ORDER_SHIFT;
+    let last = (src + len.max(1) - 1) >> ORDER_SHIFT;
+    if first == last {
+        let _guard = crate::lock_zoned!(ORDER[first % ORDER_STRIPES], "lock wait: heap source stripe");
+        return read();
+    }
+    let mut on = [false; ORDER_STRIPES];
+    for s in first..=last.min(first + ORDER_STRIPES - 1) {
+        on[s % ORDER_STRIPES] = true;
+    }
+    // In index order, so two ranges never wait on each other's stripes.
+    let mut guards: [Option<std::sync::MutexGuard<'static, ()>>; ORDER_STRIPES] = std::array::from_fn(|_| None);
+    for (i, lock) in ORDER.iter().enumerate() {
+        if on[i] {
+            guards[i] = Some(crate::lock_zoned!(lock, "lock wait: heap source range"));
+        }
+    }
+    read()
+}
+
+/// A thread's own upload memory and the copies it queued, so that
+/// announcements on different threads do not wait for one another: only
+/// the submission that takes the copies ([`drain_lanes`]) and a trim look
+/// at another thread's lane. Copies keep one order across lanes by
+/// [`Queued::seq`].
+struct Lane {
+    staging: Staging,
+    small: prestage::Pending,
+    queued: Vec<Queued>,
+    /// [`OWN`] as last taken, by [`OWN_GEN`].
+    own_gen: u64,
+    own: Arc<Vec<(usize, usize)>>,
+}
+
+/// Every thread's lane, for the submissions that drain them.
+static LANES: Mutex<Vec<Arc<Mutex<Lane>>>> = Mutex::new(Vec::new());
+
+/// The card's own ranges ([`cards_own`]) for the lanes, and how often they
+/// changed.
+static OWN: Mutex<Option<Arc<Vec<(usize, usize)>>>> = Mutex::new(None);
+static OWN_GEN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static LANE: Arc<Mutex<Lane>> = {
+        let lane = Arc::new(Mutex::new(Lane {
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            queued: Vec::new(),
+            small: prestage::Pending::default(),
+            own_gen: u64::MAX,
+            own: Arc::new(Vec::new()),
+        }));
+        LANES.lock().unwrap_or_else(|e| e.into_inner()).push(lane.clone());
+        lane
+    };
+}
+
+/// Whether announcements go through the lanes: always, but for the
+/// diagnostics check, which keeps its model under the feed's lock.
+fn lanes_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    true
+}
+
+/// The first piece of `[at, to)` at or after `at` outside `own` (sorted and
+/// apart).
+fn next_piece(own: &[(usize, usize)], mut at: usize, to: usize) -> Option<(usize, usize)> {
+    let mut i = own.partition_point(|&(_, b)| b <= at);
+    while at < to {
+        match own.get(i) {
+            Some(&(a, b)) if a <= at => {
+                at = at.max(b);
+                i += 1;
+            }
+            Some(&(a, _)) => return Some((at, a.min(to))),
+            None => return Some((at, to)),
+        }
+    }
+    None
+}
+
+/// [`written`] through this thread's lane: `[from, to)` lies in the heap,
+/// which starts at `start`. False if the lane is gone (the thread is
+/// ending): the caller goes the feed's way.
+fn written_lane(from: usize, to: usize, start: usize, event: Event) -> bool {
+    LANE.try_with(|lane| {
+        let mut at = from;
+        let mut made: Option<Made> = None;
+        let mut cached_want = false;
+        loop {
+            let mut l = lane.lock().unwrap_or_else(|e| e.into_inner());
+            let own_gen = OWN_GEN.load(Ordering::Acquire);
+            if l.own_gen != own_gen {
+                l.own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+                l.own_gen = own_gen;
+            }
+            let mut want = None;
+            let (mut kept, began) = (0usize, at);
+            let mut stopped = to;
+            while let Some((a, b)) = next_piece(&l.own, at, to) {
+                let Lane { staging, small, .. } = &mut *l;
+                // A retry may have been made for a standalone large write
+                // whose range changed while we dropped the lane lock.
+                let cached = prestage::enabled() && small.accepts(b - a) && (made.is_none() || cached_want);
+                let result = if cached {
+                    small.snapshot(a, b, start, staging, &mut made)
+                } else {
+                    let len = b - a;
+                    match staging.cut_from(len as u64, &mut made) {
+                        Err(w) => Err(w),
+                        Ok(Piece { buffer, offset, data, arena }) => {
+                            let read = || {
+                                if event == Event::WriteBack && len >= WRITEBACK_MIN {
+                                    writeback_copy(a, data, len);
+                                } else {
+                                    take(a, data, len);
+                                }
+                            };
+                            let item = |seq| Queued { buffer, offset, arena, at: (a - start) as u64, len: len as u64, seq };
+                            if !open_lanes() {
+                                let seq = ordered(a, len, read);
+                                l.queued.push(item(seq));
+                            } else if len <= 4096 && let Some(_stripe) = source_order::try_small(a, b)
+                            {
+                                // No blocking acquire in reverse order. Small, uncontended
+                                // copies can keep their existing lane guard.
+                                read();
+                                l.queued.push(item(next_seq()));
+                            } else {
+                                // cut_from pins a disjoint allocation until taken(). No
+                                // other producer writes this thread's lane. A drain can
+                                // consume all earlier copies during the wait and memcpy.
+                                drop(l);
+                                l = with_ordered(a, len, || {
+                                    read();
+                                    let mut guard = crate::lock_zoned!(lane, "lock wait: heap publish");
+                                    // Sequence assignment and insertion stay atomic to
+                                    // drain_lanes, and same-byte readers still serialize.
+                                    guard.queued.push(item(next_seq()));
+                                    guard
+                                });
+                            }
+                            Ok(())
+                        }
+                    }
+                };
+                if let Err(w) = result {
+                    cached_want = cached;
+                    want = Some(w);
+                    stopped = a;
+                    at = a;
+                    break;
+                }
+                kept += b - a;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (b - a) as u64);
+                at = b;
+            }
+            if kept > 0 {
+                QUEUED.store(true, Ordering::Release);
+            }
+            drop(l);
+            if kept < stopped - began {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (stopped - began - kept) as u64);
+            }
+            // Made for a range that came out otherwise: dropped unlocked.
+            drop(made.take());
+            let Some(want) = want else { return };
+            match want.make_fed() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return;
+                }
+            }
+        }
+    })
+    .is_ok()
+}
+
+/// Every lane's queued copies into `out`, each piece taken by submission
+/// `number` in its lane's upload memory. Under the feed's lock (lock order:
+/// the feed, then a lane).
+fn drain_lanes(out: &mut Vec<Queued>, number: u64, mut batch: Option<&mut prestage::Batch>) -> bool {
+    // One cut for every lane: the copies numbered before it, all of which
+    // are in their lanes by the time a lane's lock is had (a number is
+    // taken and its copy queued in one hold of the lane's lock). A copy
+    // numbered after it stays for the next submission, so no copy goes to
+    // the card behind a later-numbered one of the same bytes.
+    let cut = SEQ.load(Ordering::Acquire);
+    let lanes = LANES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut any = false;
+    let mut left = false;
+    for lane in &lanes {
+        let mut l = crate::lock_zoned!(lane, "lock wait: heap drain lane");
+        if let Some(batch) = batch.as_deref_mut() {
+            let Lane { small, staging, .. } = &mut *l;
+            left |= small.drain(cut, number, staging, batch);
+        }
+        if l.queued.is_empty() {
+            continue;
+        }
+        // A lane appends sequence numbers under its own lock, so the
+        // submission takes a prefix and leaves later copies in place.
+        if lane_pieces_enabled() && batch.is_none() && !prestage::enabled()
+            && !open_lanes() && !lane.is_poisoned()
+            && l.queued.last().is_some_and(|q| q.seq < cut)
+        {
+            // Without cached snapshots every cut in this lane belongs
+            // to a queued piece. While holding its lock, drain them
+            // together, leaving the allocation for the next writes.
+            out.append(&mut l.queued);
+            l.staging.take_all(number);
+            any = true;
+            continue;
+        }
+        let ready = l.queued.partition_point(|q| q.seq < cut);
+        left |= ready < l.queued.len();
+        if ready == 0 {
+            continue;
+        }
+        let start = out.len();
+        out.extend(l.queued.drain(..ready));
+        for q in &out[start..] {
+            l.staging.taken(q.arena, number);
+        }
+        any = true;
+    }
+    if left {
+        QUEUED.store(true, Ordering::Release);
+    }
+    any
 }
 
 /// The card buffer and what it is of.
@@ -201,6 +592,19 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+}
+
+/// First byte of the mapped card heap. Held for the run by `Feed::heap`.
+#[derive(Clone, Copy)]
+pub(crate) struct Direct(*mut u8);
+
+// SAFETY: the feed serializes the mapped buffer's CPU writes.
+unsafe impl Send for Direct {}
+
+impl Direct {
+    pub(crate) fn new(data: *mut u8) -> Self {
+        Self(data)
+    }
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -214,6 +618,7 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    direct: Option<Direct>,
     queued: Vec<Queued>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
@@ -239,6 +644,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
@@ -292,10 +698,18 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    crate::lock_zoned!(FEED, "lock wait: heap feed")
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let lanes = LANES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for lane in &lanes {
+        let released = match lane.try_lock() {
+            Ok(mut l) => l.staging.trim(finished, now),
+            Err(_) => continue,
+        };
+        drop(released);
+    }
     let released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
@@ -374,6 +788,22 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
+    fn write_direct(&mut self, base: Direct, start: usize, from: usize, to: usize) {
+        // SAFETY: the published heap includes the whole translated range.
+        let dst = unsafe { base.0.add(from - start) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: the source is a separate diagnostic buffer.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+        } else {
+            take(from, dst, to - from);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        take(from, dst, to - from);
+    }
+
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -388,16 +818,16 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
+            let seq = take_ordered(from, beside.as_mut_ptr(), to - from);
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        let seq = take_ordered(from, data, to - from);
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -418,7 +848,7 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, direct: Option<Direct>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -433,14 +863,22 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let filled = if let Some(base) = direct {
+            feed.write_direct(base, start, start, end);
+            finish_direct_writes();
+            feed.direct = Some(base);
+            Ok(())
+        } else {
+            feed.queue(start, start, end, &mut made)
+        };
+        if let Err(want) = filled {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
             }
             drop(feed);
             drop(made.take());
-            match want.make() {
+            match want.make_fed() {
                 Some(m) => {
                     made = Some(m);
                     continue;
@@ -461,13 +899,17 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        DIRECT.store(direct.is_some(), Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+             title's announcements {}; nothing compared, nothing fetched back, no guards",
+            if direct.is_some() { "through direct card writes" }
+            else if crate::host::fed_ordered_active() { "through ordered graphics uploads" }
+            else { "through the copy queue" }
         );
         return true;
     }
@@ -486,6 +928,13 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// Only ordinary title memory backed by a separate card buffer. The
+/// upload path has its own snapshot and store fences. Never skip a cache
+/// write-back on CPU-visible card memory or outside the published range.
+pub fn staged_source(address: usize, len: usize) -> bool {
+    len != 0 && holds(address as u64, len as u64) && !DIRECT.load(Ordering::Acquire)
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -534,6 +983,47 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     out
 }
 
+static DIRECT: AtomicBool = AtomicBool::new(false);
+
+fn finish_direct_writes() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: x86-64 supports SFENCE.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Writes only the title's ranges, using the current ownership split under
+/// the feed lock. The title already orders a reuse against its previous
+/// readers, as required by the ordinary feed's independent copy queue.
+fn write_direct_range(feed: &mut Feed, base: Direct, start: usize, from: usize, to: usize, event: Event) {
+    if from >= to {
+        return;
+    }
+    let mut cursor = from;
+    let mut kept = 0;
+    let mut i = feed.cards_own.partition_point(|&(_, end)| end <= from);
+    while cursor < to {
+        let (lo, hi) = feed.cards_own.get(i).copied().unwrap_or((to, to));
+        let end = to.min(lo);
+        if end > cursor {
+            feed.write_direct(base, start, cursor, end);
+            kept += end - cursor;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (end - cursor) as u64);
+        }
+        cursor = end.max(cursor).max(hi);
+        i += 1;
+    }
+    if kept != 0 {
+        finish_direct_writes();
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -558,6 +1048,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // The heap made: through this thread's lane, with no lock another
+    // announcing thread takes.
+    if stop != 0 && !DIRECT.load(Ordering::Acquire) && lanes_on() && written_lane(address.max(start), end.min(stop), start, event) {
+        // No lane, source, or feed lock held here. The usual submission
+        // also drains every lane, including any write arriving afterwards.
+        if len >= 512 * 1024 {
+            crate::host::offer_idle_heap();
+        }
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -577,6 +1077,10 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        if let Some(base) = feed.direct {
+            write_direct_range(&mut feed, base, start, from, to, event);
+            return;
+        }
         if opt && from < to {
             while overlaps_in_flight(&feed.in_flight, from, to) {
                 feed = IN_FLIGHT_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
@@ -701,7 +1205,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         if let Some((a, b, Piece { buffer, offset, data, arena })) = unlocked_copy {
             let piece_len = b - a;
-            take(a, data, piece_len);
+            let seq = take_ordered(a, data, piece_len);
             {
                 let mut guard = self::feed();
                 remove_in_flight(&mut guard.in_flight, a, b);
@@ -711,6 +1215,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                     arena,
                     at: (a - start) as u64,
                     len: piece_len as u64,
+                    seq,
                 });
                 QUEUED.store(true, Ordering::Release);
                 IN_FLIGHT_DONE.notify_all();
@@ -727,7 +1232,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
-        match want.make() {
+        match want.make_fed() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
@@ -736,6 +1241,136 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         at = a;
     }
+}
+
+/// Freed transient pages remain readable until the enclosing enqueue.
+/// Collect only those final snapshots. Kicks and retained pages still
+/// publish individually, and the title never sees a page returned early.
+pub struct ReleasedPages {
+    ranges: [(usize, usize); 32],
+    count: usize,
+    bytes: usize,
+}
+
+impl ReleasedPages {
+    pub fn new() -> Self {
+        Self { ranges: [(0, 0); 32], count: 0, bytes: 0 }
+    }
+
+    pub fn push(&mut self, start: usize, len: usize) {
+        if self.count == self.ranges.len() || len > (2 << 20) - self.bytes {
+            self.flush();
+        }
+        if len == 0 || len > 2 << 20 {
+            written(start, len, Event::TransientRelease);
+            return;
+        }
+        self.ranges[self.count] = (start, len);
+        self.count += 1;
+        self.bytes += len;
+    }
+
+    pub fn flush(&mut self) {
+        let pages = &self.ranges[..self.count];
+        if self.count != 0 && (self.count == 1 || !release_batch(pages, self.bytes)) {
+            for &(address, len) in pages {
+                written(address, len, Event::TransientRelease);
+            }
+        }
+        self.count = 0;
+        self.bytes = 0;
+    }
+}
+
+impl Default for ReleasedPages {
+    fn default() -> Self { Self::new() }
+}
+
+pub fn batch_releases() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(target_arch = "x86_64") && !cfg!(feature = "diagnostics")
+            && std::env::var_os("LARP_TRANSIENT_PAGE_BATCH").is_some_and(|v| v == "1")
+            && crate::safecopy::r422_dirty_opt_enabled() && !prestage::enabled()
+    })
+}
+
+/// Reserve once from this writer's arena. An allocation miss, a partially
+/// covered page or a card-owned byte falls back before anything is queued.
+fn release_batch(pages: &[(usize, usize)], bytes: usize) -> bool {
+    if !batch_releases() || !on() || !lanes_on() || DIRECT.load(Ordering::Acquire) {
+        return false;
+    }
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
+    let mut mask = 0u64;
+    for &(src, len) in pages {
+        let Some(end) = src.checked_add(len) else { return false };
+        if src < start || end > stop || len == 0 {
+            return false;
+        }
+        for stripe in (src >> ORDER_SHIFT)..=((end - 1) >> ORDER_SHIFT) {
+            mask |= 1 << (stripe % ORDER_STRIPES);
+        }
+    }
+    LANE.try_with(|lane| {
+        let mut lane = lane.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_at_cut = OWN_GEN.load(Ordering::Acquire);
+        if lane.own_gen != gen_at_cut {
+            lane.own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+            lane.own_gen = gen_at_cut;
+        }
+        if pages.iter().any(|&(src, len)| overlaps_cards_own(&lane.own, src, src + len)) {
+            return false;
+        }
+        let Ok(piece) = lane.staging.cut(bytes as u64) else { return false };
+        let zone = larp_tracy::zone!("heap feed: batch final transient pages");
+        lane.staging.split(&piece, pages.len() as u32);
+        lane.queued.reserve(pages.len());
+        // Acquire in the same order as ordered(). Every source is protected
+        // until the snapshots have a contiguous sequence interval. A submit
+        // cut cannot split the interval or consume an unfinished upload.
+        const _: () = assert!(ORDER_STRIPES == 64);
+        let mut locks = [const { None }; ORDER_STRIPES];
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            locks[i] = Some(ORDER[i].lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut offset = 0usize;
+        let mut fence = false;
+        for &(src, len) in pages {
+            let dest = piece.data.wrapping_add(offset);
+            match crate::safecopy::copy_known_wc_unfenced(src as *const u8, dest, len) {
+                Some(streamed) => fence |= streamed,
+                // The fault handler has fenced any partial stores. Retry
+                // only this page, preserving the normal zero-fill rule.
+                None => take(src, dest, len),
+            }
+            offset += len;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if fence {
+            // SAFETY: baseline SSE2. Complete the stores before publication.
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
+        let seq = SEQ.fetch_add(pages.len() as u64, Ordering::Relaxed);
+        drop(locks);
+        let mut offset = piece.offset;
+        for (i, &(src, len)) in pages.iter().enumerate() {
+            lane.queued.push(Queued {
+                buffer: piece.buffer.clone(), offset, arena: piece.arena,
+                at: (src - start) as u64, len: len as u64, seq: seq + i as u64,
+            });
+            offset += len as u64;
+        }
+        QUEUED.store(true, Ordering::Release);
+        drop(lane);
+        count(2 * Event::TransientRelease as usize, pages.len() as u64);
+        count(2 * Event::TransientRelease as usize + 1, bytes as u64);
+        zone.text(format_args!("pages={} bytes={bytes}", pages.len()));
+        true
+    }).unwrap_or(false)
 }
 
 /// Batched counterpart of [`written`] for callers that emit many spans under
@@ -753,6 +1388,12 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
         return;
     }
     let (start_hint, stop_hint) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    if stop_hint != 0 && lanes_on() {
+        for &(address, len) in ranges {
+            written(address, len, event);
+        }
+        return;
+    }
     let mut resume_from: Option<usize> = None;
     let time_lock = tracing::enabled!(tracing::Level::DEBUG);
     {
@@ -907,6 +1548,8 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(joined.clone()));
+    OWN_GEN.fetch_add(1, Ordering::Release);
     let old = std::mem::replace(&mut feed().cards_own, joined);
     drop(old);
 }
@@ -1930,8 +2573,9 @@ pub(crate) fn queued() -> bool {
 /// Whether `take_for_send()` coalesces nearby CPU-owned fed-heap writes into
 /// contiguous staging blocks (`LARP_COPY_COALESCE_OPT`, default ON; `=0` opt-out).
 #[inline]
-pub(crate) const fn copy_coalesce_opt_enabled() -> bool {
-    true
+pub(crate) fn copy_coalesce_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_COPY_COALESCE_OPT").is_none_or(|v| v != "0"))
 }
 
 /// Maximum byte gap bridged between two CPU-owned fed-heap writes during
@@ -2000,7 +2644,10 @@ fn plan_coalesced_clusters_into(
             let (nlo, nhi) = spans[order[i]];
             let new_hi = hi.max(nhi);
             let new_len = new_hi.saturating_sub(lo);
-            if new_len > max_cluster {
+            // The cap ends a cluster only between spans apart: overlapping
+            // copies stay in one cluster (one read of the bytes as they are
+            // now), so no two clusters overlap and their order is free.
+            if new_len > max_cluster && nlo >= hi {
                 break;
             }
             let next_orig = orig_sum.saturating_add(nhi.saturating_sub(nlo));
@@ -2027,26 +2674,61 @@ fn plan_coalesced_clusters_into(
     }
 }
 
-fn plan_coalesced_clusters(
-    spans: &[(u64, u64)],
-    heap_start: usize,
-    cards_own: &[(usize, usize)],
-    max_gap: u64,
-    max_cluster: u64,
-) -> (Vec<usize>, Vec<(usize, usize, u64, u64)>) {
-    let mut order = Vec::with_capacity(spans.len());
-    let mut clusters = Vec::new();
-    plan_coalesced_clusters_into(
-        spans,
-        heap_start,
-        cards_own,
-        max_gap,
-        max_cluster,
-        &mut order,
-        &mut clusters,
-    );
-    (order, clusters)
+#[derive(Default)]
+struct CoalesceScratch {
+    spans: Vec<(u64, u64)>,
+    order: Vec<usize>,
+    clusters: Vec<(usize, usize, u64, u64)>,
+    slots: Vec<Option<Queued>>,
+    fallback: Vec<usize>,
 }
+
+thread_local! {
+    static COALESCE_SCRATCH: std::cell::RefCell<CoalesceScratch> = Default::default();
+}
+
+// A lane owns its own staging pool. With only those pools populated,
+// every attempted cluster allocation in the feed would fail. In that
+// case emit the original pieces in sequence order. This preserves every
+// dependency between overlapping writes, including partial overlaps.
+// The normal host planner still handles barriers and covered copies.
+fn lane_pieces_only(staging: &Staging) -> bool {
+    !staging.has_arenas() && lane_pieces_enabled()
+}
+
+fn lane_pieces_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_HEAP_LANE_PIECES").is_some_and(|v| v == "1")
+    })
+}
+
+/// A cut between submissions on the idle copy worker. Do not coalesce
+/// from live memory between submissions. Only drain immutable lane
+/// snapshots. The initial heap fill and any exceptional feed entries
+/// always run through the ordinary submission first.
+pub(crate) fn idle_cut(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    if !queued() || !lanes_on() || prestage::enabled() {
+        return None;
+    }
+    let feed = FEED.try_lock().ok()?;
+    if !feed.queued.is_empty() || !feed.in_flight.is_empty() || feed.direct.is_some() {
+        return None;
+    }
+    let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+    // Same sequence boundary as take_for_send. A concurrent append that
+    // missed the boundary leaves QUEUED set for the next cut.
+    let mut queued = Vec::new();
+    QUEUED.store(false, Ordering::Release);
+    drain_lanes(&mut queued, number, None);
+    drop(feed);
+    if queued.is_empty() {
+        return None;
+    }
+    queued.sort_unstable_by_key(|q| q.seq);
+    Some((queued, buffer))
+}
+
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
@@ -2057,38 +2739,129 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
             feed = IN_FLIGHT_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
         }
         QUEUED.store(false, Ordering::Release);
-        let raw_queued = std::mem::take(&mut feed.queued);
+        let mut raw_queued = std::mem::take(&mut feed.queued);
         // Unconditionally release every original queued entry's staging arena
         // wait count so replaced entries never pin Upload heaps.
         for q in &raw_queued {
             feed.staging.taken(q.arena, number);
+        }
+        if prestage::enabled() && lanes_on() && feed.direct.is_none() {
+            let heap = feed.heap.as_ref()?;
+            let (heap_start, buffer) = (heap.start, heap.shadow.buffer.clone());
+            let queued = prestage::finish(raw_queued, number, heap_start, &feed.cards_own);
+            drop(feed);
+            if queued.is_empty() {
+                return None;
+            }
+            if crate::cardzones::times() {
+                lie(&queued);
+            }
+            return Some((queued, buffer));
+        }
+        let lanes = drain_lanes(&mut raw_queued, number, None);
+        if crate::host::fed_packed_cuts() {
+            // ordered_send resolves aliases by sequence before issuing any
+            // commands. Keep the source arenas together until that pass.
+            if raw_queued.is_empty() {
+                return None;
+            }
+            let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+            drop(feed);
+            if crate::cardzones::times() {
+                lie(&raw_queued);
+            }
+            return Some((raw_queued, buffer));
+        }
+        static STITCH: OnceLock<bool> = OnceLock::new();
+        if lanes && raw_queued.len() > 1
+            && *STITCH.get_or_init(|| std::env::var_os("LARP_HEAP_STITCH").is_some_and(|v| v == "1"))
+            && !feed.staging.has_arenas() && !final_writes::enabled()
+            && copy_coalesce_opt_enabled()
+        {
+            // With no feed arenas the cluster planner cannot allocate any
+            // merged copies. The lanes already retired their staging cuts.
+            // Finish the immutable snapshot outside the producer lock.
+            let buffer = feed.heap.as_ref()?.shadow.buffer.clone();
+            drop(feed);
+            let input = raw_queued.len();
+            let zone = larp_tracy::zone!("fed heap: stitch lane uploads");
+            let dense = stitch::order(&mut raw_queued, |q| q.seq);
+            raw_queued.dedup_by(|next, prev| {
+                if prev.at.checked_add(prev.len) == Some(next.at)
+                    && prev.offset.checked_add(prev.len) == Some(next.offset)
+                    && prev.arena == next.arena && prev.buffer == next.buffer
+                    && let Some(len) = prev.len.checked_add(next.len)
+                {
+                    prev.len = len;
+                    true
+                } else {
+                    false
+                }
+            });
+            let output = raw_queued.len();
+            COALESCE_IN.fetch_add(input as u64, Ordering::Relaxed);
+            COALESCE_OUT.fetch_add(output as u64, Ordering::Relaxed);
+            if input >= 64 {
+                zone.text(format_args!("in={input} out={output} dense={dense}"));
+            }
+            drop(zone);
+            if crate::cardzones::times() {
+                lie(&raw_queued);
+            }
+            return Some((raw_queued, buffer));
+        }
+        if lanes {
+            raw_queued.sort_by_key(|q| q.seq);
         }
         let (heap_start, buffer) = match feed.heap.as_ref() {
             Some(heap) => (heap.start, heap.shadow.buffer.clone()),
             None => return None,
         };
         let raw_len = raw_queued.len() as u64;
-        let queued = if copy_coalesce_opt_enabled() && raw_queued.len() > 1 {
-            let spans: Vec<(u64, u64)> = raw_queued
-                    .iter()
-                    .map(|q| (q.at, q.at.saturating_add(q.len)))
-                    .collect();
-                let (order, clusters) = plan_coalesced_clusters(
-                    &spans,
+        if raw_len >= 128 && final_writes::enabled() {
+            // Arena retirement is already attached to this cut. The sweep
+            // only needs immutable staged bytes, so release the producer lock.
+            drop(feed);
+            let zone = larp_tracy::zone!("fed heap: resolve final writes");
+            let before: u64 = raw_queued.iter().map(|q| q.len).sum();
+            let queued = final_writes::resolve(raw_queued);
+            let after: u64 = queued.iter().map(|q| q.len).sum();
+            zone.text(format_args!("in={raw_len} out={} removed={}", queued.len(), before - after));
+            COALESCE_IN.fetch_add(raw_len, Ordering::Relaxed);
+            COALESCE_OUT.fetch_add(queued.len() as u64, Ordering::Relaxed);
+            drop(zone);
+            if crate::cardzones::times() {
+                lie(&queued);
+            }
+            return Some((queued, buffer));
+        }
+        let coalesce = raw_len > 1 && copy_coalesce_opt_enabled();
+        let queued = if coalesce && lanes && lane_pieces_only(&feed.staging) {
+            let _zone = larp_tracy::zone!("fed heap: retain ordered lane pieces", "input={raw_len}");
+            COALESCE_IN.fetch_add(raw_len, Ordering::Relaxed);
+            COALESCE_OUT.fetch_add(raw_len, Ordering::Relaxed);
+            raw_queued
+        } else if coalesce {
+            COALESCE_SCRATCH.with_borrow_mut(|scratch| {
+                let CoalesceScratch { spans, order, clusters, slots, fallback } = scratch;
+                spans.clear();
+                spans.extend(raw_queued.iter().map(|q| (q.at, q.at.saturating_add(q.len))));
+                plan_coalesced_clusters_into(
+                    spans,
                     heap_start,
                     &feed.cards_own,
                     copy_coalesce_gap(),
                     MAX_COALESCE_CLUSTER,
+                    order,
+                    clusters,
                 );
-                let mut slots: Vec<Option<Queued>> = raw_queued.into_iter().map(Some).collect();
-                let mut merged: Vec<Queued> = Vec::with_capacity(clusters.len());
+                slots.extend(raw_queued.into_iter().map(Some));
+                let mut merged = Vec::with_capacity(clusters.len());
                 let mut no_made: Option<Made> = None;
-                for (ord_start, ord_end, lo, hi) in clusters {
-                    let count = ord_end - ord_start;
-                    if count == 1 {
-                        if let Some(q) = slots[order[ord_start]].take() {
-                            merged.push(q);
-                        }
+                for &(start, end, lo, hi) in clusters.iter() {
+                    let members = &order[start..end];
+                    if let [only] = members {
+                        merged.extend(slots[*only].take());
                         continue;
                     }
                     let len = hi - lo;
@@ -2108,27 +2881,22 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         take(from, data, byte_len);
-                        // Newly cut coalesced piece also needs its arena wait count released.
                         feed.staging.taken(arena, number);
-                        merged.push(Queued {
-                            buffer: sbuf,
-                            offset,
-                            arena,
-                            at: lo,
-                            len,
-                        });
+                        merged.push(Queued { buffer: sbuf, offset, arena, at: lo, len, seq: 0 });
                     } else {
-                        // Staging arena full: fall back cleanly to original entries in order.
-                        for &orig_idx in &order[ord_start..ord_end] {
-                            if let Some(q) = slots[orig_idx].take() {
-                                merged.push(q);
-                            }
-                        }
+                        // Preserve the recorded write order when a cluster
+                        // has overlapping copies and no room to merge them.
+                        fallback.clear();
+                        fallback.extend_from_slice(members);
+                        fallback.sort_unstable_by_key(|&i| slots[i].as_ref().map_or(0, |q| q.seq));
+                        merged.extend(fallback.iter().filter_map(|&i| slots[i].take()));
                     }
                 }
+                slots.clear();
                 COALESCE_IN.fetch_add(raw_len, Ordering::Relaxed);
                 COALESCE_OUT.fetch_add(merged.len() as u64, Ordering::Relaxed);
                 merged
+            })
         } else {
             COALESCE_IN.fetch_add(raw_len, Ordering::Relaxed);
             COALESCE_OUT.fetch_add(raw_len, Ordering::Relaxed);
@@ -2151,25 +2919,33 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, buffer) = if prestage::enabled() && lanes_on() && !DIRECT.load(Ordering::Acquire) {
+        let Some(batch) = take_for_send(number) else { return };
+        batch
+    } else {
         let mut feed = feed();
         while !feed.in_flight.is_empty() {
             feed = IN_FLIGHT_DONE.wait(feed).unwrap_or_else(|e| e.into_inner());
         }
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        let mut queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
+        if drain_lanes(&mut queued, number, None) {
+            queued.sort_by_key(|q| q.seq);
+        }
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let buffer = heap.shadow.buffer.clone();
+        drop(feed);
+        if queued.is_empty() {
+            return;
+        }
+        if crate::cardzones::times() {
+            lie(&queued);
+        }
+        (queued, buffer)
     };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
@@ -2179,6 +2955,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             offset: q.offset,
             at: q.at,
             len: q.len,
+            upload_lease: None,
         })
         .collect();
     host.copy_send(number, &copies);

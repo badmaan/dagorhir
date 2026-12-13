@@ -109,10 +109,10 @@ impl At {
 
 /// In place of `gbuf_create_resource(buf, init) -> byte`.
 ///
-/// The buffer (`rage_gpu_buffer`): +8 the count (dword), +0xC the stride
+/// The buffer (`gpu_buffer`): +8 the count (dword), +0xC the stride
 /// (low 12 bits), +0xE the bind, +0x10 mem_flags (cpu_kind bits 0-1, owned
 /// bit 2, gpu_kind bits 3-4), +0x18 the memory, +0x20 the resource object,
-/// +0x38 the GPU address or record. `init` (`rage_buffer_init_data`): +0 a
+/// +0x38 the GPU address or record. `init` (`buffer_init_data`): +0 a
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
 extern "system" fn create(buf: usize, init: usize) -> u64 {
     let wcheap = WCHEAP_CREATES.load(Ordering::Relaxed);

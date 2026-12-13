@@ -42,22 +42,6 @@ pub(crate) fn win32_hle_low01_opt_enabled() -> bool {
     })
 }
 
-/// Parses `LARP_DSTORAGE_PRIO_LOW01_OPT`: default ON (`1`), set `0` for A/B comparison.
-pub(crate) fn parse_dstorage_prio_low01_opt_env(val: Option<&OsStr>) -> bool {
-    val.is_none_or(|v| v != "0")
-}
-
-/// Whether `LARP_DSTORAGE_PRIO_LOW01_OPT` is enabled (default ON).
-#[inline]
-pub(crate) fn dstorage_prio_low01_opt_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        parse_dstorage_prio_low01_opt_env(
-            std::env::var_os("LARP_DSTORAGE_PRIO_LOW01_OPT").as_deref(),
-        )
-    })
-}
-
 /// Returns `true` if `line` carries benchmark or frame-pacing telemetry that
 /// must never be rate-limited.
 #[inline]
@@ -175,14 +159,6 @@ mod tests {
         assert!(parse_win32_hle_low01_opt_env(Some(&OsString::from("1"))));
         assert!(parse_win32_hle_low01_opt_env(Some(&OsString::from("true"))));
         assert!(!parse_win32_hle_low01_opt_env(Some(&OsString::from("0"))));
-    }
-
-    #[test]
-    fn parse_dstorage_prio_low01_opt_env_defaults_on_and_respects_zero() {
-        assert!(parse_dstorage_prio_low01_opt_env(None));
-        assert!(parse_dstorage_prio_low01_opt_env(Some(&OsString::from("1"))));
-        assert!(parse_dstorage_prio_low01_opt_env(Some(&OsString::from("true"))));
-        assert!(!parse_dstorage_prio_low01_opt_env(Some(&OsString::from("0"))));
     }
 
     #[test]

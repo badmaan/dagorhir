@@ -678,9 +678,28 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_mapped::<false>(src, dst, len)
+}
+
+/// The same source checks as read, with a write-combined upload destination.
+/// A successful streaming copy is fenced before the upload can be published.
+pub(crate) fn read_upload(src: *const u8, dst: &mut [u8]) -> bool {
+    read_mapped::<true>(src, dst.as_mut_ptr(), dst.len())
+}
+
+fn read_mapped<const UPLOAD: bool>(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
+        let copy = || {
+            if UPLOAD {
+                copy_known_wc(src, dst, len)
+            } else {
+                // SAFETY: the destination is writable. Called only after
+                // checking committed heaps or holding a readable mapping.
+                unsafe { read_in_place_fast(dst, src, len) }
+            }
+        };
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -689,7 +708,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { read_in_place_fast(dst, src, len) },
+                copy,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -722,7 +741,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { read_in_place_fast(dst, src, len) },
+            copy,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -772,6 +791,12 @@ pub(crate) fn copy_known_wc_unfenced(src: *const u8, dst: *mut u8, len: usize) -
             return if unsafe { larp_read_in_place_avx512_wc_unfenced(dst, src, len) } == 0 {
                 Some(len >= 256)
             } else {
+                // A late source fault can leave streaming stores pending.
+                // Complete them before the caller retries through the kernel.
+                if len >= 256 {
+                    // SAFETY: `sfence` is part of baseline SSE2 on x86_64.
+                    unsafe { std::arch::x86_64::_mm_sfence() };
+                }
                 None
             };
         }

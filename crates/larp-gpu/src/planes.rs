@@ -139,6 +139,11 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+pub(crate) fn precompile(device: &ID3D12Device, format: DXGI_FORMAT) -> u32 {
+    let Some(p) = pass(device) else { return 0 };
+    u32::from(p.pipeline(device, format, false).is_some()) + u32::from(p.pipeline(device, format, true).is_some())
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| match Pass::new(device) {

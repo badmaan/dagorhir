@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later AND GPL-3.0-or-later"
@@ -32,12 +32,15 @@ object = { version = "0.41.0", default-features = false, features = ["read_core"
 windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
+arrayvec = "0.7.8"
 blake3 = "1.8.7"
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (MIT, C via `cc`): whole-buffer zlib inflate for dstorage requests.
+libdeflater = "1.27.0"
 # Pure-Rust LZ4 block compression for optional in-RAM dstorage-zlib cache (`LARP_DSTORAGE_ZLIB_RAM_LZ4_MB`).
 lz4_flex = { version = "0.11", default-features = false }
 walkdir = "2.5.1"

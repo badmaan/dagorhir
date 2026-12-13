@@ -132,6 +132,7 @@ struct Store {
     cap: u64,
     /// By the exact 48-byte request key: where the entry's data record is.
     index: RwLock<IndexMap>,
+    resident_data: OnceLock<Box<[u8]>>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -142,8 +143,33 @@ impl Store {
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
+            resident_data: OnceLock::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
+        }
+    }
+
+    /// Holds the existing, validated-length prefix in process memory. The
+    /// writer can only append after this prefix during the rest of the run.
+    fn load_resident_data(&self, files: &Files) {
+        let cap = std::env::var("LARP_DSTORAGE_BCPACK_RESIDENT_MB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20);
+        let len = files.data_end;
+        if len <= HEADER || len > cap {
+            return;
+        }
+        let _zone = larp_tracy::zone!("dstorage: load BCPack store into memory");
+        match load_resident_range(&files.data, 0, len as usize) {
+            Ok(bytes) => {
+                let _ = self.resident_data.set(bytes);
+                tracing::info!(bytes = len, "dstorage store: resident BCPack prefix ready");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "dstorage store: resident BCPack prefix unavailable, using file reads");
+            }
         }
     }
 }
@@ -191,6 +217,7 @@ pub(crate) fn open(dir: PathBuf) {
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
+                    store.load_resident_data(&files);
                     STATE.store(READY, Release);
                     write(store, files);
                 }
@@ -240,6 +267,22 @@ fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io
         }
     }
     Ok(())
+}
+
+pub(super) fn load_resident_range(file: &std::fs::File, start: u64, len: usize) -> std::io::Result<Box<[u8]>> {
+    const CHUNK: usize = 4 << 20;
+    if start.checked_add(len as u64).is_none() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(std::io::Error::other)?;
+    let mut scratch = vec![0; CHUNK];
+    while bytes.len() < len {
+        let chunk = &mut scratch[..CHUNK.min(len - bytes.len())];
+        read_all_at(file, chunk, start + bytes.len() as u64)?;
+        bytes.extend_from_slice(chunk);
+    }
+    Ok(bytes.into_boxed_slice())
 }
 
 fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
@@ -691,23 +734,35 @@ impl Wanted<'_> {
     /// Reads and checks the record at `loc`, through this thread's own
     /// handle on the data file and reusable scratch buffer.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+        let _zone = larp_tracy::zone!("dstorage: store read and check");
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
+            if record.len() < need {
+                record.resize(need, 0);
+            }
+            if let Some(bytes) = store.resident_data.get()
+                && let Some(src) = loc.offset.checked_add(need as u64)
+                    .and_then(|end| bytes.get(loc.offset as usize..end as usize))
+            {
+                let _zone = larp_tracy::zone!("dstorage: copy resident BCPack record");
+                record[..need].copy_from_slice(src);
+                return (record, Some(true));
+            }
             let Some(file) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
-            if record.len() < need {
-                record.resize(need, 0);
-            }
+            let _permit = super::read_limit::acquire();
+            let _read = larp_tracy::zone!("dstorage: read BCPack store from file");
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
             (record, Some(ok))
         });
         let Some(read) = read else {
             return Err(Unread::NoReader);
         };
+        let _check = larp_tracy::zone!("dstorage: validate BCPack store record");
         let start = RECORD_HEAD + loc.path_len as usize;
         let slice = &record[..need];
         let ok = read

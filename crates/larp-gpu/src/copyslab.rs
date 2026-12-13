@@ -60,6 +60,20 @@ pub(crate) enum Turn {
     Waited,
 }
 
+/// A speculative caller can skip a copy already being built. Claiming a
+/// new key still uses the same lifetime and publication as a demand maker.
+pub(crate) fn try_turn(start: u64, end: u64, object: usize, in_class: bool) -> Option<MakerGuard> {
+    let key = (start, end, object, in_class);
+    let mut keys = making().keys.try_lock().ok()?;
+    if keys.contains_key(&key) {
+        return None;
+    }
+    keys.insert(key, 1);
+    drop(keys);
+    MINE.with(|v| v.borrow_mut().push(key));
+    Some(MakerGuard { key })
+}
+
 /// Ensures at most one thread creates a host copy for `(start, end, object, in_class)`
 /// at a time; concurrent callers wait up to 200 ms and re-query the shadow table.
 pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn {
@@ -70,6 +84,7 @@ pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn 
     let m = making();
     let mut keys = m.keys.lock().unwrap_or_else(|e| e.into_inner());
     if keys.contains_key(&key) {
+        let _zone = larp_tracy::zone!("title buffer: wait for another maker");
         let began = Instant::now();
         let most = Duration::from_millis(200);
         while keys.contains_key(&key) {

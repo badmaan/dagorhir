@@ -135,7 +135,7 @@ pub struct Calls {
     pub requested_bytes: usize,
     /// `tex_mip_slot_push_free_q(texinfo)`.
     pub push_free: usize,
-    /// `tex_desc_to_d3d_desc_thunk(out, rage_tex_desc, bind, allow swizzle)`:
+    /// `tex_desc_to_d3d_desc_thunk(out, tex_desc, bind, allow swizzle)`:
     /// the console's 56-byte resource description.
     pub d3d_desc: usize,
     /// `desc_view_pool_alloc_thunk(&slot)`.
@@ -174,7 +174,7 @@ pub struct Calls {
     pub needs_state_track: usize,
     /// `tex_alloc_state_track(texture, levels, slices, bind)`.
     pub alloc_state_track: usize,
-    /// `tex_desc_plain_size_q(rage_tex_desc) -> bytes`: every level's bytes,
+    /// `tex_desc_plain_size_q(tex_desc) -> bytes`: every level's bytes,
     /// times the slices.
     pub plain_size: usize,
     /// `tex_create_d3d_resource(texture, placement) -> bool`.
@@ -197,7 +197,7 @@ pub struct Calls {
     /// `array_ptr_reserve_q(array, count)`: {+0 capacity, +4 count, +8 items}.
     pub array_reserve: usize,
     /// The plain image's measures at a level: `tex_level_row_pitch_q(width,
-    /// format, level)`, `tex_level_slice_pitch_q(rage_tex_desc, level)`,
+    /// format, level)`, `tex_level_slice_pitch_q(tex_desc, level)`,
     /// `tex_level_extent_aligned_q(extent, format, level)`,
     /// `tex_level_depth_q(depth, dimension, level)`.
     pub row_pitch: usize,

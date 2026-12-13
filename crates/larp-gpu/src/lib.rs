@@ -15,6 +15,23 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// `mutex`'s guard (poison ignored); a wait for it, when another thread holds
+/// it, is a profiler zone named `name` (tracy builds), so lock waits show
+/// where they stall.
+macro_rules! lock_zoned {
+    ($mutex:expr, $name:literal) => {
+        match $mutex.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _zone = larp_tracy::zone!($name);
+                $mutex.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    };
+}
+pub(crate) use lock_zoned;
+
 mod submitzones;
 pub mod framewaits;
 pub use host::{spike_diag_add_dstorage_us, spike_diag_add_fence_wait_us};
@@ -26,6 +43,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod async_copy;
 mod pix;
 mod made;
 mod heaps;
@@ -94,6 +112,7 @@ pub mod alloc_stats {
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod drivercache;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

@@ -696,6 +696,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    // Lists recorded on the layer's list threads are made first.
+    // SAFETY: the title passes `count` lists.
+    crate::list::finish_all(unsafe { std::slice::from_raw_parts(lists, count as usize) });
+    // The heap pass's look at named slots, ahead on the layer's thread.
+    crate::draw::heap_pass_ahead();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -976,6 +981,17 @@ pub fn on_submit_thread(hook: fn()) {
 }
 
 #[inline]
+/// Promotes the calling thread as the submission thread (`on_submit_thread`'s
+/// hook): the layer's thread that sends the title's submissions for it
+/// (`crate::host::async_submit`).
+pub(crate) fn promote_as_submit_thread() {
+    if crate::critical_path_opt_enabled()
+        && let Some(hook) = ON_SUBMIT_THREAD.get()
+    {
+        hook();
+    }
+}
+
 fn ensure_submit_thread_promoted() {
     thread_local! {
         static PROMOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

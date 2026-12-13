@@ -51,6 +51,9 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    // A retained source has exclusive knowledge of reset history only
+    // while this token survives. Losing or evicting it costs a full read.
+    sources: Vec<(usize, usize, u64)>,
 }
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
@@ -60,6 +63,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    sources: Vec::new(),
 });
 
 /// Mirrors `Journal::kept` so callers can skip redundant `ask_ahead` /
@@ -374,6 +378,14 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
+impl Journal {
+    // Called under the journal lock before either kernel reset site,
+    // including failed watch requests and cached submission probes.
+    fn invalidate_sources(&mut self, first: usize, last: usize) {
+        self.sources.retain(|&(a, b, _)| a >= last || first >= b);
+    }
+}
+
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
@@ -384,6 +396,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
+    j.invalidate_sources(first, last);
     let failed = crate::vmcalls::timed(
         || unsafe {
             GetWriteWatch(
@@ -420,6 +433,97 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         }
     }
     true
+}
+
+/// A submission usually follows the same object's lock close with no
+/// intervening writes. Check other consumers' resets under the journal
+/// lock and probe for any still-dirty page without resetting the kernel.
+/// A clean answer preserves the old stamp. Anything else takes the usual
+/// reset and range-copy path, including short-buffer and busy answers.
+pub(crate) fn upload_clean(at: usize, len: usize, since: u64) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let Some(end) = at.checked_add(len) else { return false };
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    let Ok(j) = JOURNAL.try_read() else { return false };
+    if since == 0 || since > j.asked || j.written.range(first..last).any(|(_, &w)| w > since) {
+        return false;
+    }
+    let mut page = 0usize;
+    let mut count = 1usize;
+    let mut granularity = 0;
+    // SAFETY: the result holds exactly one pointer. No reset means
+    // other readers and a submission's cached probes are undisturbed.
+    let status = crate::vmcalls::timed(
+        || unsafe {
+            GetWriteWatch(0, (first * PAGE) as *const _, (last - first) * PAGE,
+                (&mut page as *mut usize).cast(), &mut count, &mut granularity)
+        },
+        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+    );
+    status == 0 && count == 0 && granularity as usize == KERNEL_PAGE
+}
+
+/// Query a live CPU-only object immediately before copying it. A submission's
+/// cached answer can predate this close, so never reuse it or reset its pages
+/// while it stands. Use the same journal and clock as all other copies:
+/// resets by either side remain visible to the other.
+pub(crate) fn upload_writes(
+    at: usize, len: usize, since: u64, disjoint: bool, dirty: impl FnMut(usize, usize),
+) -> Result<u64, &'static str> {
+    query_upload(at, len, since, disjoint, false, dirty).map(|(now, _)| now)
+}
+
+/// Return whether the previously uploaded source survived all intervening
+/// watch resets, including those from a CPU object on a common boundary.
+pub(crate) fn source_writes(
+    at: usize, len: usize, since: u64, dirty: impl FnMut(usize, usize),
+) -> Result<(u64, bool), &'static str> {
+    query_upload(at, len, since, true, true, dirty)
+}
+
+fn query_upload(
+    at: usize, len: usize, since: u64, disjoint: bool, source: bool, mut dirty: impl FnMut(usize, usize),
+) -> Result<(u64, bool), &'static str> {
+    let end = at.checked_add(len).ok_or("overflow")?;
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
+    let mut j = JOURNAL.try_write().map_err(|_| "busy")?;
+    // Only a kept set is final. ask_once can still extend a nonempty
+    // transient set with the earlier stamp, after ask_ahead unlocks.
+    // Reject even a partial overlap, including rounded boundary pages.
+    if !j.ahead.is_empty() || j.kept {
+        if !disjoint || !j.kept {
+            return Err("ahead");
+        }
+        let i = j.ahead.partition_point(|&(_, to)| to <= first);
+        if j.ahead.get(i).is_some_and(|&(from, _)| from < last) {
+            return Err("overlap");
+        }
+    }
+    j.asked = j.asked.checked_add(1).ok_or("clock")?;
+    let now = j.asked;
+    // ask_kernel records this query using ahead_asked. Restore the
+    // submission's stamp before releasing the journal, even on failure.
+    let partial = since != 0 && (!source || j.sources.contains(&(first, last, since)));
+    let prior = std::mem::replace(&mut j.ahead_asked, now);
+    let ok = ask_kernel(&mut j, first, last);
+    j.ahead_asked = prior;
+    if !ok {
+        return Err("kernel");
+    }
+    if source {
+        if j.sources.len() == 64 {
+            j.sources.remove(0);
+        }
+        j.sources.push((first, last, now));
+    }
+    if partial {
+        for (&page, &when) in j.written.range(first..last) {
+            if when > since {
+                dirty((page * PAGE).saturating_sub(at), ((page + 1) * PAGE).min(end) - at);
+            }
+        }
+    }
+    Ok((now, partial))
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -481,6 +585,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
         crate::vmcalls::spared();
     }
     // SAFETY: the answer buffer holds `count` entries.
+    j.invalidate_sources(first, last);
     let failed = view || crate::vmcalls::timed(
         || unsafe {
             GetWriteWatch(
@@ -721,6 +826,7 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            let _zone = larp_tracy::zone!("guards: waiting for the lock");
             let started = std::time::Instant::now();
             let what = if which == 0 { crate::stall::Doing::GuardsLock } else { crate::stall::Doing::JournalLock };
             let _noted = crate::stall::doing(what, 0);
@@ -1106,22 +1212,17 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut others = Vec::new();
-    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() < MANY_VIEWS {
-            others.extend(aliases.into_iter().map(|a| a / BLOCK));
-        }
-    }
-    if others.is_empty() {
+    // Use the same guard -> view lock order as protect_aliases.
+    let mut g = guards();
+    if g.clean.is_empty() {
         return;
     }
-    let mut g = guards();
-    for block in others {
+    crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |addr| {
+        let block = addr / BLOCK;
         if g.protected.contains(&block) && g.clean.remove(&block) {
             ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
+    });
 }
 
 /// Whether every block of `[at, at + len)` is one we made read-only

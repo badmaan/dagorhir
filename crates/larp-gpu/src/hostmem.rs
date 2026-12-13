@@ -182,6 +182,11 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let _ = committed_with_bytes(pool, heap, resource);
 }
 
+pub(crate) fn texture_bytes(desc: D3D12_RESOURCE_DESC) -> Option<u64> {
+    let host = crate::host::host()?;
+    Some(crate::texheap::allocation_info(host, desc).SizeInBytes)
+}
+
 /// As [`committed`], returning the allocation size in bytes (`Some(bytes)`) so
 /// callers (e.g. `HostTexture::new_with_bytes`) do not repeat
 /// `GetResourceAllocationInfo` for the same texture.
@@ -191,12 +196,45 @@ pub(crate) fn committed_with_bytes(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, res
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
-        let host = crate::host::host()?;
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        texture_bytes(desc)?
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag(resource, pool, place_of(heap), bytes, None);
     Some(bytes)
+}
+
+/// Reserves room for a mapped upload buffer before calling the driver.
+/// Outstanding reservations include buffers still held by submissions.
+pub(crate) fn capped_upload(
+    pool: Pool,
+    place: Place,
+    bytes: u64,
+    used: &'static AtomicU64,
+    limit: u64,
+    make: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    let reservation = Reservation::new(used, limit, bytes)?;
+    let buffer = make()?;
+    tag(&buffer, pool, place, bytes, Some(reservation)).then_some(buffer)
+}
+
+struct Reservation {
+    used: &'static AtomicU64,
+    bytes: u64,
+}
+
+impl Reservation {
+    fn new(used: &'static AtomicU64, limit: u64, bytes: u64) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(bytes).filter(|&next| next <= limit)
+        }).ok()?;
+        Some(Self { used, bytes })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -204,7 +242,7 @@ pub(crate) fn committed_with_bytes(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, res
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, None);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -232,8 +270,10 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, reservation: Option<Reservation>) -> bool {
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, _reservation: reservation,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -246,7 +286,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
         if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }
+        return false;
     }
+    true
 }
 
 /// A counted object's pool, place and bytes: private data of the object, a
@@ -259,6 +301,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    _reservation: Option<Reservation>,
 }
 
 #[repr(C)]

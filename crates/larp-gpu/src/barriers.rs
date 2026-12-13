@@ -439,18 +439,17 @@ fn union_access(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Expands composite `D3D12_BARRIER_SYNC` stage masks (`SYNC_ALL_SHADING`,
-/// `SYNC_NON_PIXEL_SHADING`, `SYNC_DRAW`) into their constituent atomic
-/// pipeline stages per `D3D12EnhancedBarriers.md` so stage-overlap and
-/// subsumption checks are exact.
+/// Aggregate Synchronization Scopes in D3D12EnhancedBarriers.md. Retain
+/// aggregate bits so a set of individual stages cannot claim the aggregate.
+/// Neither ALL_SHADING nor NON_PIXEL_SHADING includes ray tracing.
 #[inline]
 fn expand_sync(s: u32) -> u32 {
-    let mut out = s & !(SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_DRAW);
+    let mut out = s;
     if s & SYNC_ALL_SHADING != 0 {
-        out |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        out |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_NON_PIXEL_SHADING;
     }
     if s & SYNC_NON_PIXEL_SHADING != 0 {
-        out |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        out |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING;
     }
     if s & SYNC_DRAW != 0 {
         out |= SYNC_INDEX_INPUT
@@ -469,25 +468,9 @@ fn sync_covers_opts(sup: u32, sub: u32, expand_composite: bool) -> bool {
     if !valid(sup) || !valid(sub) {
         return false;
     }
-    if sup == SYNC_ALL {
-        return true;
-    }
-    if sub == SYNC_ALL {
-        return false;
-    }
-    if expand_composite {
-        let sup_e = expand_sync(sup);
-        let sub_e = expand_sync(sub);
-        (sup_e & sub_e) == sub_e
-    } else {
-        (sup & sub) == sub
-    }
-}
-
-/// Whether valid non-split sync mask `sup` covers every stage in `sub`.
-#[inline]
-fn sync_covers(sup: u32, sub: u32) -> bool {
-    sync_covers_opts(sup, sub, barrier_narrow_opt_enabled())
+    // Only the covering side needs expansion. If it contains an aggregate
+    // it already covers every constituent of that aggregate.
+    sup == SYNC_ALL || (sup & sub) == sub || (expand_composite && expand_sync(sup) & sub == sub)
 }
 
 /// Whether access mask `sup` covers every access in `sub`.
@@ -511,6 +494,20 @@ const BUFFER_COMMON_ACCESS: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_INDIRECT_ARGUMENT
     | ACCESS_COPY_DEST
     | ACCESS_COPY_SOURCE;
+
+// Direct-list buffer consumers, including predication (aliased with
+// EXECUTE_INDIRECT / INDIRECT_ARGUMENT in D3D12) and UAV clears.
+const BUFFER_COPY_SYNC: u32 = SYNC_DRAW
+    | SYNC_ALL_SHADING
+    | SYNC_INDEX_INPUT
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_CLEAR_UAV
+    | SYNC_COPY;
+const BUFFER_COPY_RT_SYNC: u32 = SYNC_RAYTRACING
+    | SYNC_BUILD_RTAS
+    | SYNC_COPY_RTAS
+    | windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32;
+const BUFFER_COPY_ACCESS: u32 = BUFFER_COMMON_ACCESS | ACCESS_STREAM_OUTPUT;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -577,6 +574,7 @@ struct Group {
 
 /// `D3D12_BUFFER_BARRIER`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct BufferRecord {
     sync: [u32; 2],
     access: [u32; 2],
@@ -598,6 +596,64 @@ struct TextureRecord {
     flags: u32,
     _pad: u32,
 }
+/// A title barrier batch borrows both its groups and their arrays only for
+/// the call. Keep all of the records together until the worker consumes
+/// them. Reconstruct the pointers only while the owned arrays are live.
+enum SavedGroup {
+    Textures(Vec<TextureRecord>),
+    Buffers(Vec<BufferRecord>),
+}
+
+pub(crate) struct SavedGroups(Vec<SavedGroup>);
+
+impl SavedGroups {
+    pub(crate) fn capture(count: u32, groups: *const u8, mut hold: impl FnMut(crate::object::This)) -> Option<Self> {
+        if groups.is_null() || !(1..=MOST_GROUPS).contains(&count) {
+            return None;
+        }
+        // SAFETY: the title supplies count groups, as for read().
+        let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        if groups.iter().any(|g| g.records.is_null() || !(1..=MOST_RECORDS).contains(&g.count)
+            || !matches!(g.kind, GROUP_TEXTURE | GROUP_BUFFER))
+        {
+            return None;
+        }
+        let mut owned = Vec::with_capacity(groups.len());
+        for group in groups {
+            let n = group.count as usize;
+            if group.kind == GROUP_TEXTURE {
+                // SAFETY: this group contains n texture barriers. read()
+                // resolves each named texture, so retain it through replay.
+                let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), n) };
+                for r in records {
+                    hold(r.resource as crate::object::This);
+                }
+                owned.push(SavedGroup::Textures(records.to_vec()));
+            } else {
+                // SAFETY: n buffer barriers. read() uses resource only as
+                // a coalescing key, never as a live object.
+                let records = unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), n) };
+                owned.push(SavedGroup::Buffers(records.to_vec()));
+            }
+        }
+        Some(Self(owned))
+    }
+
+    pub(crate) fn record(self, list: &HostList) {
+        let mut groups = self.0.iter().map(|g| match g {
+            SavedGroup::Textures(v) => Group { kind: GROUP_TEXTURE, count: v.len() as u32, records: v.as_ptr().cast() },
+            SavedGroup::Buffers(v) => Group { kind: GROUP_BUFFER, count: v.len() as u32, records: v.as_ptr().cast() },
+        });
+        if self.0.len() == 1 {
+            let group = groups.next().unwrap();
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        } else {
+            let batch: Vec<_> = groups.collect();
+            title_groups(list, batch.len() as u32, batch.as_ptr().cast());
+        }
+    }
+}
+
 /// A texture barrier's first mip level when it names every subresource.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
@@ -661,6 +717,15 @@ fn is_uav_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let (layout, access, sync) = side_as_given(layout, access, sync, depth_unordered);
+    // The enhanced barriers' rules: NONE goes with no access only, and ALL
+    // stands alone. A title scope that breaks them is widened to ALL (as
+    // larpcity/larp #2389): the driver is never handed an invalid pair.
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync };
+    (layout, access, sync)
+}
+
+fn side_as_given(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -1209,7 +1274,12 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
                     for r in records {
-                        let g = Global { sync: r.sync, access: r.access };
+                        // As in `side`: ALL alone, NONE with no access.
+                        let valid = |k: usize| {
+                            let (sync, access) = (r.sync[k], r.access[k]);
+                            if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync }
+                        };
+                        let g = Global { sync: [valid(0), valid(1)], access: r.access };
                         #[cfg(feature = "diagnostics")]
                         {
                             *pairs.entry(g).or_insert(0) += 1;
@@ -1384,7 +1454,9 @@ impl Read {
             // entry does not name: its sync and access also as a global
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
+            if twin_needs_global(r) {
+                self.take(Global { sync: r.sync, access: r.access });
+            }
             if let Some(to_twin) = twin_copy_direction(r.layout, r.flags, hiz_opt) {
                 let tex_idx = self.textures.len();
                 self.twins.push((to_twin, at, twin, r.sub, tex_idx));
@@ -1568,6 +1640,22 @@ impl Read {
     }
 }
 
+fn twin_needs_global(record: &TextureRecord) -> bool {
+    static TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trim = *TRIM.get_or_init(|| {
+        let on = std::env::var_os("LARP_TWIN_SKIP_UNUSED_GLOBAL").is_some_and(|v| v == "1");
+        tracing::info!(on, "barriers: omit unused global depth-twin waits");
+        on
+    });
+    const DEPTH_ACCESS: u32 = ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE;
+    // Both sides name depth access exclusively. Any shader, copy, split or
+    // unknown access keeps the original global ordering.
+    let depth_only = record.access.iter().all(|&access| access != 0 && access & !DEPTH_ACCESS == 0)
+        && record.layout.iter().all(|layout| matches!(*layout, LAYOUT_DEPTH_STENCIL_READ | LAYOUT_DEPTH_STENCIL_WRITE));
+    !trim || !depth_only || !(Global { sync: record.sync, access: record.access }).known()
+        || (record.sync[0] | record.sync[1]) & SYNC_SPLIT != 0
+}
+
 /// The ops line of a title call `(count, groups)` that [`read`] read into
 /// `read`: each entry in the title's order, then what was kept, and what the
 /// host was given (`recorded`).
@@ -1665,10 +1753,12 @@ pub(crate) enum Wait {
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
+    BufferCopyBefore,
     /// Between the two copies through a list buffer of `copy_owned`.
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    BufferCopyAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1694,7 +1784,7 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore if narrow => Global {
+            Wait::CopyBefore | Wait::BufferCopyBefore if narrow => Global {
                 sync: [SYNC_ALL_SHADING | SYNC_COPY, SYNC_COPY],
                 access: [
                     ACCESS_UNORDERED_ACCESS
@@ -1706,22 +1796,44 @@ impl Wait {
                     ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
                 ],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::CopyBefore | Wait::BufferCopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter if narrow => Global {
+            Wait::CopyAfter | Wait::BufferCopyAfter if narrow => Global {
                 sync: [
                     SYNC_COPY,
                     SYNC_ALL_SHADING | SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT | SYNC_COPY | SYNC_BUILD_RTAS,
                 ],
                 access: [ACCESS_COPY_DEST | ACCESS_COPY_SOURCE, BUFFER_COMMON_ACCESS],
             },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::CopyAfter | Wait::BufferCopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
 
-    fn global(self) -> Global {
+    fn global(self, list: &HostList) -> Global {
+        if matches!(self, Wait::BufferCopyBefore | Wait::BufferCopyAfter) {
+            static SCOPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let enabled = *SCOPED.get_or_init(|| {
+                let on = std::env::var_os("LARP_SCOPED_COPY_BARRIER").is_some_and(|v| v == "1");
+                tracing::info!(on, "barriers: scope buffer-only copy waits on direct lists");
+                on
+            });
+            // The narrowed mask includes stages specific to direct lists.
+            if enabled && unsafe { list.list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT {
+                let (sync, access) = if crate::rt::active() {
+                    (BUFFER_COPY_SYNC | BUFFER_COPY_RT_SYNC, BUFFER_COPY_ACCESS | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE)
+                } else {
+                    (BUFFER_COPY_SYNC, BUFFER_COPY_ACCESS)
+                };
+                let copy = ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+                return if self == Wait::BufferCopyBefore {
+                    Global { sync: [sync, SYNC_COPY], access: [access, copy] }
+                } else {
+                    Global { sync: [SYNC_COPY, sync], access: [copy, access] }
+                };
+            }
+        }
         self.global_with(narrow_enabled())
     }
 
@@ -1730,8 +1842,10 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
+            Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::BufferCopyAfter => "after a buffer copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1740,9 +1854,9 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore | Wait::BufferCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::CopyAfter | Wait::BufferCopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -1787,11 +1901,13 @@ fn is_subsumed_by_full(g: Global) -> bool {
 
 
 /// Whether valid non-split global barrier `sup` completely subsumes `sub`.
+#[inline]
 fn global_subsumes(sup: Global, sub: Global) -> bool {
-    sync_covers(sup.sync[0], sub.sync[0])
-        && sync_covers(sup.sync[1], sub.sync[1])
-        && access_covers(sup.access[0], sub.access[0])
-        && access_covers(sup.access[1], sub.access[1])
+    if !access_covers(sup.access[0], sub.access[0]) || !access_covers(sup.access[1], sub.access[1]) {
+        return false;
+    }
+    let expand = barrier_narrow_opt_enabled();
+    sync_covers_opts(sup.sync[0], sub.sync[0], expand) && sync_covers_opts(sup.sync[1], sub.sync[1], expand)
 }
 
 /// Attempts to coalesce two non-split global barriers into one without adding
@@ -1828,6 +1944,31 @@ fn try_coalesce_globals(a: Global, b: Global, merge_axes: bool) -> Option<Global
         }
     }
     None
+}
+
+/// Prune entries covered by a widened barrier. On the last input, a merge
+/// may have made another entry compatible. Fold it during the same scan,
+/// once no later input can benefit from the original separate scopes.
+fn prune_merged_globals(globals: &mut [Global], idx: usize, last: bool, merge_axes: bool) -> usize {
+    let mut widened = globals[idx];
+    let mut slot = idx;
+    let mut kept = 0;
+    for i in 0..globals.len() {
+        let g = globals[i];
+        if i == idx {
+            slot = kept;
+        } else if global_subsumes(widened, g) {
+            continue;
+        } else if last && let Some(c) = try_coalesce_globals(widened, g, merge_axes) {
+            widened = c;
+            continue;
+        } else {
+            globals[kept] = g;
+        }
+        kept += 1;
+    }
+    globals[slot] = widened;
+    kept
 }
 
 /// Compacts `globals` strictly in place (zero heap allocations, retaining
@@ -1900,15 +2041,8 @@ fn compact_globals_in_place_p3(
         }
         if let Some(idx) = merged_at {
             if p3_opt {
-                let widened = globals[idx];
-                let mut kept2 = 0usize;
-                for i in 0..write {
-                    if i == idx || !global_subsumes(widened, globals[i]) {
-                        globals[kept2] = globals[i];
-                        kept2 += 1;
-                    }
-                }
-                write = kept2;
+                let last = read + 1 == globals.len();
+                write = prune_merged_globals(&mut globals[..write], idx, last, merge_axes);
             }
         } else {
             globals[write] = g;
@@ -1990,7 +2124,7 @@ fn merge_globals_opts_p3(
         }
         return;
     }
-    for &g in src {
+    for (read, &g) in src.iter().enumerate() {
         if dst.iter().any(|&e| e == g || global_subsumes(e, g)) {
             continue;
         }
@@ -2007,19 +2141,41 @@ fn merge_globals_opts_p3(
         }
         if let Some(idx) = merged_at {
             if p3_opt {
-                let widened = dst[idx];
-                let mut write = 0usize;
-                for read in 0..dst.len() {
-                    if read == idx || !global_subsumes(widened, dst[read]) {
-                        dst[write] = dst[read];
-                        write += 1;
-                    }
-                }
+                let write = prune_merged_globals(dst, idx, read + 1 == src.len(), merge_axes);
                 dst.truncate(write);
             }
         } else {
             dst.push(g);
         }
+    }
+}
+
+#[cfg(test)]
+mod global_merge_tests {
+    use super::*;
+
+    #[test]
+    fn shading_scope_excludes_ray_tracing() {
+        for shading in [SYNC_ALL_SHADING, SYNC_NON_PIXEL_SHADING] {
+            assert!(sync_covers_opts(shading, SYNC_COMPUTE_SHADING, true));
+            assert!(!sync_covers_opts(shading, SYNC_RAYTRACING, true));
+            assert!(!sync_covers_opts(shading, SYNC_SPLIT, true));
+        }
+        assert!(!sync_covers_opts(SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, true));
+        assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_COMMON));
+    }
+
+    #[test]
+    fn same_sync_merge_unlocks_another_stage() {
+        let uav = ACCESS_UNORDERED_ACCESS;
+        let srv = ACCESS_SHADER_RESOURCE;
+        let first = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_VERTEX_SHADING], access: [uav, srv] };
+        let second = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: [uav, uav | srv] };
+        let last = Global { access: [uav, uav], ..first };
+        let mut globals = vec![first, second, last];
+        compact_globals_in_place_p3(&mut globals, false, true, true, true);
+        let expected = Global { sync: [first.sync[0], first.sync[1] | second.sync[1]], ..second };
+        assert_eq!(globals, [expected]);
     }
 }
 
@@ -2435,9 +2591,10 @@ fn coalesce_buffer_barriers(buffers: &mut Vec<Buffer>) {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    let global = wait.global(list);
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || format!("wait (ours, {}): global {}", wait.name(), global.text());
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -2448,7 +2605,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    list.record_barriers(&[wait.global()], &[]);
+    list.record_barriers(&[global], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture

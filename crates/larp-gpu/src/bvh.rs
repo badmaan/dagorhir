@@ -42,6 +42,13 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+pub(crate) fn bulk_rt_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(feature = "diagnostics") && *ON.get_or_init(|| {
+        std::env::var_os("LARP_RT_BULK_READS").is_none_or(|v| v == "1")
+    })
+}
+
 /// The bytes of an index buffer in the console's packed format (DXGI
 /// format 53 in a geometry description), at `ib`, as the builder's
 /// triangle loaders read it (`ReloadTriangles.ll`, `LoadTriangles.ll`): a
@@ -55,7 +62,35 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
-    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+    let (ib, available) = crate::pieces::readable_span(ib, 12, crate::pieces::Reader::PackedIndices);
+    if bulk_rt_reads() && ib != 0 {
+        // Same arena as pieces::go_up. Only a resolved, in-bounds live
+        // system copy qualifies. A fault or other address still takes the
+        // normal guarded title read. No index bytes survive this call.
+        let copy = |offset: usize, dst: &mut [u8]| {
+            let Some(at) = ib.checked_add(offset as u64) else { return false };
+            let src = at as *const u8;
+            (offset + dst.len() <= available
+                && crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len()))
+                || crate::host::read_into(src, dst)
+        };
+        let mut header = [0; 8];
+        if copy(0, &mut header) {
+            let d0 = u32::from_le_bytes(header[..4].try_into().unwrap());
+            let d1 = u32::from_le_bytes(header[4..].try_into().unwrap());
+            let len = (d0 as usize & 0x1FFFF) * 16;
+            let mut small = [0; 512];
+            let mut large;
+            let records = if len <= small.len() {
+                &mut small[..len]
+            } else {
+                large = vec![0u8; len];
+                &mut large[..]
+            };
+            let ok = len == 0 || copy(12, records);
+            return packed_indices_len(d0, d1, if ok { records } else { &[] });
+        }
+    }
     let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
         return 0;
     };

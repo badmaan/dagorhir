@@ -97,6 +97,10 @@ pub(crate) fn prime(device: &ID3D12Device) {
     let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
 }
 
+/// The generation of [`places`]' names: blobs named before it are compiled
+/// again once, in the same order and places (upstream 70807aab).
+const GENERATION: u32 = 1;
+
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
 /// For a sampler not in [`TITLE`] the place is this run's own, and so is the
@@ -108,6 +112,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
     let mut name = b"sampler places".to_vec();
+    name.extend(GENERATION.to_le_bytes());
     for s in samplers {
         let w = words(s);
         let place = made.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
@@ -121,10 +126,32 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         });
         name.extend((place as u32).to_le_bytes());
         if TITLE.get(place) != Some(&w) {
+            RUN_OWN.set(true);
             name.extend(run().to_le_bytes());
         }
     }
     name
+}
+
+thread_local! {
+    static RUN_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn reset_run_own() {
+    RUN_OWN.set(false);
+}
+
+pub(super) fn run_own() -> bool {
+    RUN_OWN.get()
+}
+
+pub(super) fn manifest_identity() -> &'static [u8] {
+    let Some(made) = MADE.get() else { return b"unordered" };
+    if made.lock().unwrap_or_else(|error| error.into_inner()).samplers.starts_with(&TITLE) {
+        b"title places"
+    } else {
+        b"this run's places"
+    }
 }
 
 /// A number of this run's own.

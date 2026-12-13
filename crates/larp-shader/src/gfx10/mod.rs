@@ -46,6 +46,10 @@ pub enum Encoding {
     Scratch,
 }
 
+/// MIMG with non-sequential addressing has at most five dwords. The
+/// synthetic site markers in `emit::sites` use six.
+pub type Words = arrayvec::ArrayVec<u32, 6>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -53,7 +57,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
 }
 
 impl Instruction {
@@ -286,11 +290,16 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let mut words = Words::new();
+    words.push(w);
+    for i in 1..len {
+        words.push(word(i)?);
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words,
     })
 }
 
@@ -368,6 +377,16 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn longest_instruction_and_synthetic_marker_fit_inline() {
+        let code: Vec<_> = [0xf000_0006u32, 1, 2, 3, 4].into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut words = instruction(&code, 0).unwrap().words;
+        assert_eq!(&words[..], &[0xf000_0006, 1, 2, 3, 4]);
+        assert!(instruction(&code[..16], 0).is_err());
+        words.push(5);
+        assert_eq!(words.len(), 6);
+    }
 
     #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {

@@ -1,7 +1,7 @@
 //! Buffers of streamed memory on the card: pieces of the layer's own
 //! buffers, named by addresses of the layer's.
 //!
-//! **What the title does.** A buffer object (`rage_gpu_buffer`) holds its
+//! **What the title does.** A buffer object (`gpu_buffer`) holds its
 //! CPU memory at +0x18 and the address the GPU reads at +0x38 (for bind & 4
 //! a constant-view record made from it). The title's `gbuf_create_resource`
 //! is the one writer of both for the buffers it creates and those placed in
@@ -152,7 +152,13 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        *shadows = vec![None; slots as usize];
+        for serial in &BUFFER_SERIAL {
+            serial.fetch_add(1, Ordering::Release);
+        }
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -237,80 +243,179 @@ struct Piece {
     bound: bool,
 }
 
-impl Piece {
+/// A piece in [`State::by_system`]: its address and system range
+/// `[start, end)` (fixed for its life). Zero-length pieces still occupy
+/// their start address for the lifetime lookup.
+#[derive(Clone, Copy)]
+struct Near {
+    address: u64,
+    start: usize,
+    end: usize,
+}
+
+impl Near {
     fn meets(&self, a: usize, b: usize) -> bool {
-        self.system < b && a < self.system + self.used.max(1)
+        self.start < b && a < self.end.max(self.start + 1)
     }
 }
 
-/// O(1) max-free reject + O(log N) best-fit size index (`by_len`)
-/// for `pieces::Buffer::free`, eliminating O(N) linear scans across fragmented
-/// buffers under the global `PIECES` mutex (`LARP_PIECES_FAST_ALLOC_OPT`,
-/// default ON / `=0` opt-out).
-#[inline(always)]
-const fn pieces_fast_alloc_opt_enabled() -> bool {
-    true
-}
-
-/// Free unit runs of a large buffer, indexed by start unit (`by_pos`) and
-/// optionally by `(len, first)` (`by_len`) for O(1) max-free reject and
-/// O(log N) best-fit allocation.
+/// The size index preserves the exact (length, address) best-fit order.
+/// Boundary tags replace the second address tree. A free run of length n
+/// has n in both endpoint cells and zero everywhere else. Only a freshly
+/// returned region can be between two runs, so each neighbour is one read.
 struct FreeUnits {
-    by_pos: BTreeMap<u32, u32>,
     by_len: std::collections::BTreeSet<(u32, u32)>,
+    by_pos: BTreeMap<u32, u32>,
+    tags: Option<Box<[u32]>>,
 }
 
 impl FreeUnits {
     fn new(units: u32) -> Self {
-        let mut by_len = std::collections::BTreeSet::new();
-        if pieces_fast_alloc_opt_enabled() {
-            by_len.insert((units, 0));
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dense = *ENABLED.get_or_init(|| {
+            std::env::var_os("LARP_PIECES_BOUNDARY_TAGS").is_some_and(|value| value == "1")
+        });
+        Self::with_tags(units, dense)
+    }
+
+    fn with_tags(units: u32, dense: bool) -> Self {
+        let mut free = Self {
+            by_len: std::collections::BTreeSet::new(),
+            by_pos: BTreeMap::new(),
+            // Two permanent zeroes make both ends behave like occupied units.
+            tags: dense.then(|| vec![0; units as usize + 2].into_boxed_slice()),
+        };
+        free.insert(0, units);
+        free
+    }
+
+    fn insert(&mut self, first: u32, n: u32) {
+        debug_assert!(n > 0);
+        if let Some(tags) = &mut self.tags {
+            tags[first as usize + 1] = n;
+            tags[(first + n) as usize] = n;
+        } else {
+            self.by_pos.insert(first, n);
         }
-        Self {
-            by_pos: BTreeMap::from([(0, units)]),
-            by_len,
+        self.by_len.insert((n, first));
+    }
+
+    fn remove(&mut self, first: u32, n: u32) {
+        if let Some(tags) = &mut self.tags {
+            tags[first as usize + 1] = 0;
+            tags[(first + n) as usize] = 0;
+        } else {
+            self.by_pos.remove(&first);
         }
+        let removed = self.by_len.remove(&(n, first));
+        debug_assert!(removed);
     }
 
     fn take(&mut self, n: u32) -> Option<u32> {
-        {
-            if self.by_len.last().is_none_or(|&(max_len, _)| max_len < n) {
-                return None;
+        if self.largest() < n {
+            return None;
+        }
+        let &(len, first) = self.by_len.range((n, 0)..).next()?;
+        self.remove(first, len);
+        if len > n {
+            self.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    fn largest(&self) -> u32 {
+        self.by_len.last().map_or(0, |&(len, _)| len)
+    }
+
+    fn give(&mut self, first: u32, n: u32) {
+        let end = first + n;
+        let (left, right) = if let Some(tags) = &self.tags {
+            (tags[first as usize], tags[end as usize + 1])
+        } else {
+            let left = self.by_pos.range(..first).next_back()
+                .filter(|&(&at, &len)| at + len == first)
+                .map_or(0, |(_, &len)| len);
+            (left, self.by_pos.get(&end).copied().unwrap_or(0))
+        };
+        if left > 0 {
+            self.remove(first - left, left);
+        }
+        if right > 0 {
+            self.remove(end, right);
+        }
+        self.insert(first - left, left + n + right);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn boundary_tags_preserve_best_fit_and_coalescing() {
+    let mut tree = FreeUnits::with_tags(257, false);
+    let mut tags = FreeUnits::with_tags(257, true);
+    let mut live = Vec::new();
+    let mut seed = 7_u32;
+    for i in 0..20_000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        if !live.is_empty() && (seed >> 31 != 0 || i % 8 == 0) {
+            let (at, n) = live.swap_remove(seed as usize % live.len());
+            tree.give(at, n);
+            tags.give(at, n);
+        } else {
+            let n = 1 + (seed >> 14) % 13;
+            let taken = tree.take(n);
+            assert_eq!(tags.take(n), taken);
+            if let Some(at) = taken {
+                live.push((at, n));
             }
-            let &(len, first) = self.by_len.range((n, 0)..).next()?;
-            self.by_len.remove(&(len, first));
-            self.by_pos.remove(&first);
-            if len > n {
-                self.by_pos.insert(first + n, len - n);
-                self.by_len.insert((len - n, first + n));
+        }
+        assert_eq!(tree.by_len, tags.by_len);
+    }
+    for (at, n) in live {
+        tags.give(at, n);
+    }
+    assert_eq!(tags.take(257), Some(0));
+    assert_eq!(tags.largest(), 0);
+    assert!(tags.tags.unwrap().iter().all(|&x| x == 0));
+}
+
+/// Maximum free run by slot. Each internal node holds the larger child,
+/// allowing the first slot with room to be found without scanning buffers.
+struct FreeSlotIndex {
+    leaves: usize,
+    tree: Vec<u32>,
+}
+
+impl FreeSlotIndex {
+    fn new(slots: usize) -> Self {
+        let leaves = slots.next_power_of_two();
+        Self { leaves, tree: vec![0; leaves * 2] }
+    }
+
+    fn set(&mut self, slot: u32, largest: u32) {
+        let mut at = self.leaves + slot as usize;
+        let mut largest = largest;
+        while self.tree[at] != largest {
+            self.tree[at] = largest;
+            if at == 1 {
+                break;
             }
-            Some(first)
+            at /= 2;
+            largest = self.tree[at * 2].max(self.tree[at * 2 + 1]);
         }
     }
 
-    fn give(&mut self, mut first: u32, mut n: u32) {
-        let fast = pieces_fast_alloc_opt_enabled();
-        if let Some((&a, &len)) = self.by_pos.range(..first).next_back()
-            && a + len == first
-        {
-            self.by_pos.remove(&a);
-            if fast {
-                self.by_len.remove(&(len, a));
+    fn first(&self, n: u32) -> Option<u32> {
+        if self.tree[1] < n {
+            return None;
+        }
+        let mut at = 1;
+        while at < self.leaves {
+            at *= 2;
+            if self.tree[at] < n {
+                at += 1;
             }
-            first = a;
-            n += len;
         }
-        if let Some(&len) = self.by_pos.get(&(first + n)) {
-            self.by_pos.remove(&(first + n));
-            if fast {
-                self.by_len.remove(&(len, first + n));
-            }
-            n += len;
-        }
-        self.by_pos.insert(first, n);
-        if fast {
-            self.by_len.insert((n, first));
-        }
+        Some((at - self.leaves) as u32)
     }
 }
 
@@ -339,6 +444,41 @@ struct Upload {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    lease: Option<std::sync::Arc<UploadLease>>,
+}
+
+/// A mapped 32 MiB slab. Every live cut retains its lease until the copy
+/// that reads it retires, or until an unsent cut is discarded.
+pub(crate) struct UploadLease {
+    buffer: Option<ID3D12Resource>,
+    data: usize,
+}
+
+const UPLOAD_SPARE_LIMIT: usize = 4;
+static UPLOAD_SPARES: Mutex<Vec<(ID3D12Resource, usize)>> = Mutex::new(Vec::new());
+
+fn reuse_upload_slabs() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_PIECES_REUSE_UPLOAD_SLABS").is_some_and(|value| value == "1");
+        tracing::info!(enabled, "pieces: reuse completed upload slabs");
+        enabled
+    })
+}
+
+impl Drop for UploadLease {
+    fn drop(&mut self) {
+        let (_, pressured) = crate::heaps::host_mem_telemetry();
+        if pressured {
+            return;
+        }
+        let mut spares = UPLOAD_SPARES.lock().unwrap_or_else(|error| error.into_inner());
+        if spares.len() < UPLOAD_SPARE_LIMIT
+            && let Some(buffer) = self.buffer.take()
+        {
+            spares.push((buffer, self.data));
+        }
+    }
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -351,23 +491,108 @@ enum SettledDrop {
 // SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
 
+/// When split, only validated uploads enter this queue. Producers validate
+/// the piece generation under STATE and keep STATE through publication or
+/// cancellation. The lock order is always STATE then SEND. Submission takes
+/// SEND alone, so allocating a range cannot stall a ready upload.
+#[derive(Default)]
+struct Pending {
+    copies: Vec<Option<crate::host::CopyUp>>,
+    /// Each piece owns a linked list of indices into `copies`, newest first.
+    previous_copy: Vec<Option<usize>>,
+    last_copy: crate::host::FastMap<u64, usize>,
+    cancelled: Vec<crate::host::CopyUp>,
+    /// All charges including producers still filling upload memory.
+    bytes: u64,
+    /// Charges for just the live copies already visible to take.
+    published: u64,
+}
+
+fn split_send() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_PIECES_SPLIT_SEND").is_some_and(|value| value == "1"))
+}
+
+fn send_queue() -> std::sync::MutexGuard<'static, Pending> {
+    static SEND: std::sync::LazyLock<Mutex<Pending>> = std::sync::LazyLock::new(Mutex::default);
+    crate::lock_zoned!(SEND, "lock wait: pieces send queue")
+}
+
+impl Pending {
+    fn push(&mut self, id: u64, copy: crate::host::CopyUp) {
+        let previous = self.last_copy.insert(id, self.copies.len());
+        self.previous_copy.push(previous);
+        self.published += copy.len;
+        self.copies.push(Some(copy));
+        HAS_COPIES.store(true, Ordering::Release);
+    }
+
+    fn cancel(&mut self, id: u64) {
+        // Its copies not yet taken by a submission go with it. The indices
+        // leave holes in enqueue order, so other pieces' copies keep their
+        // order and the release visits only its own pending copies.
+        if let Some(mut at) = self.last_copy.remove(&id) {
+            loop {
+                if let Some(copy) = self.copies[at].take() {
+                    self.bytes = self.bytes.saturating_sub(copy.len);
+                    self.published -= copy.len;
+                    self.cancelled.push(copy);
+                }
+                let Some(previous) = self.previous_copy[at] else { break };
+                at = previous;
+            }
+            DRAINED.notify_all();
+        }
+    }
+
+    fn uncharge(&mut self, len: u64) {
+        self.bytes = self.bytes.saturating_sub(len);
+        if split_send() {
+            DRAINED.notify_all();
+        }
+    }
+
+    fn drain(&mut self) -> (Vec<Option<crate::host::CopyUp>>, Vec<crate::host::CopyUp>) {
+        let copies = std::mem::take(&mut self.copies);
+        let cancelled = std::mem::take(&mut self.cancelled);
+        self.previous_copy.clear();
+        self.last_copy.clear();
+        HAS_COPIES.store(false, Ordering::Release);
+        // A concurrent drain may run between reservation and publication.
+        // Keep the charge for producers still filling their cuts when split.
+        let had = if split_send() { self.published } else { self.bytes };
+        self.published = 0;
+        self.bytes -= had;
+        if had != 0 {
+            DRAINED.notify_all();
+        }
+        (copies, cancelled)
+    }
+}
+
+impl State {
+    fn with_pending<R>(&mut self, f: impl FnOnce(&mut Pending) -> R) -> R {
+        if split_send() { f(&mut send_queue()) } else { f(&mut self.pending) }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// By first slot.
     buffers: BTreeMap<u32, Buffer>,
+    free_slot_index: Option<FreeSlotIndex>,
     /// Slots taken, by any buffer.
     taken: Vec<bool>,
     /// By address.
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
-    /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    /// system ranges may meet each other's), with each one's system range
+    /// so a meeting needs no look in `pieces`.
+    by_system: crate::host::FastMap<usize, Vec<Near>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
+    pending: Pending,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -378,20 +603,69 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
+/// Whether a submission needs to drain the queued or cancelled copies,
+/// and the earliest submission that may free retired piece storage.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    crate::lock_zoned!(STATE, "lock wait: pieces")
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+
+// Replacing a piece within a large backing buffer does not change the
+// answer. A replacement of the buffer itself must invalidate it. Stripes
+// can collide, which only forces another read under SHADOWS.
+const BUFFER_STRIPES: usize = 128;
+static BUFFER_SERIAL: [AtomicU64; BUFFER_STRIPES] = [const { AtomicU64::new(0) }; BUFFER_STRIPES];
+
+fn publish_buffer(shadows: &mut [Option<Arc<Shadow>>], slot: u32, value: Option<Arc<Shadow>>) {
+    if let Some(entry) = shadows.get_mut(slot as usize) {
+        *entry = value;
+        BUFFER_SERIAL[slot as usize % BUFFER_STRIPES].fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Private to the recording. Only the backing object is reused, never
+/// address offsets, view limits, held resources or refresh decisions.
+#[derive(Default)]
+pub(crate) struct BufferMemo {
+    slots: Vec<Option<(u64, u64, Arc<Shadow>)>>,
+}
+
+impl BufferMemo {
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&mut self, base: u64, slot: u32) -> Option<&Arc<Shadow>> {
+        let i = slot as usize % BUFFER_STRIPES;
+        let serial = &BUFFER_SERIAL[i];
+        if let Some(Some((key, generation, shadow))) = self.slots.get(i)
+            && *key == base && *generation == serial.load(Ordering::Acquire)
+        {
+            shadow.used_again();
+        } else {
+            // Read the serial while still holding the same read lock as
+            // the Arc. A concurrent writer cannot tag an old Arc as new.
+            let (generation, value) = {
+                let all = SHADOWS.read().unwrap_or_else(|e| e.into_inner());
+                (serial.load(Relaxed), all.get(slot as usize)?.clone()?)
+            };
+            if i >= self.slots.len() {
+                self.slots.resize_with(i + 1, || None);
+            }
+            self.slots[i] = Some((base, generation, value));
+        }
+        self.slots[i].as_ref().map(|(_, _, v)| v)
+    }
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -401,13 +675,18 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
-/// avoid probing hundreds/thousands of empty 64 KiB buckets in
-/// `pieces::State::meeting()` on large unmaps/remaps when `by_system` is sparse,
-/// and skip sort/dedup when <= 1 piece matches (`LARP_PIECES_FAST_MEETING_OPT`,
-/// default ON / `=0` opt-out).
-#[inline(always)]
-const fn pieces_fast_meeting_opt_enabled() -> bool {
-    true
+/// The address representing the same host copy as `address` for a
+/// one-byte ask. [`answer`] selects by the start slot alone. Replacing
+/// that slot also changes `stage::seq` while holding the shadows lock,
+/// so the existing draw memo invalidation applies to all its addresses.
+#[inline]
+pub(crate) fn shadow_slot(address: u64) -> Option<(u64, u32)> {
+    if address != u64::MAX && holds(address, 1) {
+        let slot = slot_of(address);
+        Some((slot_address(slot), slot))
+    } else {
+        None
+    }
 }
 
 impl State {
@@ -416,42 +695,36 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
-    /// Live pieces whose system range meets `[a, b)`, by address.
-    fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
+    /// Visits live pieces whose system range meets `[a, b)`.
+    /// A piece spanning several buckets can be visited more than once.
+    fn visit_meeting(&self, a: usize, b: usize, mut visit: impl FnMut(&Near)) {
         if self.by_system.is_empty() {
-            return Vec::new();
+            return;
         }
         let first = a / REACH;
         let last = (b.max(a + 1) - 1) / REACH;
-        let fast = pieces_fast_meeting_opt_enabled();
-        if fast && first == last {
-            let Some(there) = self.by_system.get(&first) else {
-                return Vec::new();
-            };
-            // Each piece appears at most once per `REACH` bucket, so no sort/dedup needed.
-            let mut found = Vec::new();
-            for &address in there {
-                if self.pieces.get(&address).is_some_and(|p| p.meets(a, b)) {
-                    found.push(address);
-                }
-            }
-            return found;
-        }
-        let mut found = Vec::new();
-        if fast && (last - first + 1) > self.by_system.len() {
+        let mut visit_bucket = |there: &[Near]| there.iter().filter(|n| n.meets(a, b)).for_each(&mut visit);
+        if (last - first + 1) > self.by_system.len() {
             for (&part, there) in &self.by_system {
-                if part < first || part > last {
-                    continue;
+                if (first..=last).contains(&part) {
+                    visit_bucket(there);
                 }
-                found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
             }
         } else {
             for part in first..=last {
-                let Some(there) = self.by_system.get(&part) else { continue };
-                found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+                if let Some(there) = self.by_system.get(&part) {
+                    visit_bucket(there);
+                }
             }
         }
-        if found.len() > 1 {
+    }
+
+    /// Live pieces whose system range meets `[a, b)`, by address.
+    fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
+        let mut found = Vec::new();
+        self.visit_meeting(a, b, |n| found.push(n.address));
+        // One bucket contains each piece once and already supplies its insertion order.
+        if found.len() > 1 && a / REACH != (b.max(a + 1) - 1) / REACH {
             found.sort_unstable();
             found.dedup();
         }
@@ -466,12 +739,12 @@ impl State {
         }
         let first = a / REACH;
         let last = (b.max(a + 1) - 1) / REACH;
-        if pieces_fast_meeting_opt_enabled() && (last - first + 1) > self.by_system.len() {
+        if (last - first + 1) > self.by_system.len() {
             for (&part, there) in &self.by_system {
                 if part < first || part > last {
                     continue;
                 }
-                if there.iter().any(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))) {
+                if there.iter().any(|n| n.meets(a, b)) {
                     return true;
                 }
             }
@@ -479,7 +752,7 @@ impl State {
         } else {
             for part in first..=last {
                 let Some(there) = self.by_system.get(&part) else { continue };
-                if there.iter().any(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))) {
+                if there.iter().any(|n| n.meets(a, b)) {
                     return true;
                 }
             }
@@ -499,6 +772,9 @@ impl State {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         free.give(first, n);
+                        if let Some(index) = &mut self.free_slot_index {
+                            index.set(slot, free.largest());
+                        }
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -509,9 +785,7 @@ impl State {
                         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
-                            }
+                            publish_buffer(&mut shadows, s, None);
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
@@ -544,6 +818,10 @@ impl State {
     fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
+            static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *INDEX.get_or_init(|| std::env::var_os("LARP_PIECES_FREE_SLOT_INDEX").is_some_and(|v| v == "1")) {
+                self.free_slot_index = Some(FreeSlotIndex::new(self.taken.len()));
+            }
         }
         let Some(slot) = self.free_slots(slots) else {
             add(NO_SLOT, 1);
@@ -551,9 +829,20 @@ impl State {
             return None;
         };
         let host = crate::host::host()?;
+        // On cards with room, use the existing whole-buffer representation
+        // for geometry. This avoids paging and tile updates for its pieces.
+        static WHOLE_GEOMETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_whole = large && *WHOLE_GEOMETRY.get_or_init(|| {
+            std::env::var_os("LARP_WHOLE_GEOMETRY").is_some_and(|v| v == "1")
+        });
+        let whole = if use_whole && crate::cardmem::may_place(size) {
+            host.uav_buffer(crate::hostmem::Pool::Geometry, size)
+        } else {
+            None
+        };
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
-        let sparse = if large {
+        let sparse = if large && whole.is_none() {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 CHUNK,
@@ -567,13 +856,16 @@ impl State {
         } else {
             None
         };
-        let resource = match &sparse {
+        if whole.is_some() {
+            crate::sparse::whole(crate::sparse::Class::Geometry);
+        }
+        let resource = whole.or_else(|| match &sparse {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
             }
             None => host.uav_buffer_scratch(crate::hostmem::Pool::Geometry, size),
-        };
+        });
         let Some(resource) = resource else {
             add(NO_BUFFER, 1);
             said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
@@ -588,13 +880,14 @@ impl State {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
-                if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
-                }
+                publish_buffer(&mut shadows, s, Some(shadow.clone()));
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| FreeUnits::new(UNITS));
+        if large && let Some(index) = &mut self.free_slot_index {
+            index.set(slot, UNITS);
+        }
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -609,21 +902,29 @@ impl State {
     /// Room for a piece of `len` bytes: its slot and offset, and the chunks
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    fn room(&mut self, len: u64, clock: &mut ReserveClock) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
         if len > OWN {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            clock.mark(5);
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = free.take(n) {
-                found = Some((slot, first));
-                break;
-            }
-        }
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let search = if larp_tracy::ON
+            && *TRACE.get_or_init(|| std::env::var_os("LARP_TRACY_PIECES_ROOM").is_some_and(|v| v == "1"))
+        {
+            larp_tracy::zone!("pieces: find a free GPU range")
+        } else {
+            larp_tracy::Zone::off()
+        };
+        let found = if let Some(index) = &self.free_slot_index {
+            index.first(n).and_then(|slot| Some((slot, self.buffers.get_mut(&slot)?.free.as_mut()?.take(n)?)))
+        } else {
+            self.buffers.iter_mut().find_map(|(&slot, b)| Some((slot, b.free.as_mut()?.take(n)?)))
+        };
+        drop(search);
+        clock.mark(4);
         let (slot, first) = match found {
             Some(found) => found,
             None => {
@@ -632,6 +933,7 @@ impl State {
                 (slot, free.take(n)?)
             }
         };
+        clock.mark(5);
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
         let span = match &b.sparse {
@@ -647,6 +949,9 @@ impl State {
             },
             None => None,
         };
+        if let Some(index) = &mut self.free_slot_index {
+            index.set(slot, b.free.as_ref()?.largest());
+        }
         Some((slot, offset, span))
     }
 
@@ -659,7 +964,7 @@ impl State {
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
-                there.retain(|&a| a != address);
+                there.retain(|n| n.address != address);
                 if there.is_empty() {
                     self.by_system.remove(&part);
                 }
@@ -668,6 +973,10 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
+        // Cancellation and take serialize on the pending queue. The host
+        // increments STARTED before take. If it won, sampling STARTED below
+        // therefore protects the span through that submission's completion.
+        self.with_pending(|queue| queue.cancel(p.id));
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
@@ -684,7 +993,7 @@ impl State {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data, None), None)),
                 _ => Err(Want::Own(len)),
             };
         }
@@ -701,7 +1010,7 @@ impl State {
         let at = a.used;
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }, a.lease.clone()), spare))
     }
 }
 
@@ -720,7 +1029,7 @@ enum Made {
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (ID3D12Resource, u64, *mut u8, Option<std::sync::Arc<UploadLease>>);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -732,9 +1041,29 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
-            crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            let reuse = reuse_upload_slabs();
+            let spare = if reuse {
+                UPLOAD_SPARES.lock().unwrap_or_else(|error| error.into_inner()).pop()
+            } else {
+                None
+            };
+            let (buffer, data) = match spare {
+                Some((buffer, data)) => {
+                    let _zone = larp_tracy::zone!("pieces: reuse completed upload slab");
+                    (buffer, data as *mut u8)
+                }
+                None => {
+                    let _zone = larp_tracy::zone!("pieces: create upload slab");
+                    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+                    crate::host::name(&buffer, || "the pieces' upload memory".into());
+                    (buffer, data)
+                }
+            };
+            let lease = reuse.then(|| std::sync::Arc::new(UploadLease {
+                buffer: Some(buffer.clone()),
+                data: data as usize,
+            }));
+            Made::Upload(Upload { buffer, data, used: 0, lease })
         }
     })
 }
@@ -772,6 +1101,50 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
 }
 
+#[cfg(not(feature = "diagnostics"))]
+fn piece_overlap_stats_inline() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_PIECE_OVERLAP_INLINE").is_none_or(|v| v != "0"))
+}
+
+/// Relative stage times for slow reservations. Add text to the existing
+/// zone only for outliers. All units are nanoseconds, including preemption.
+struct ReserveClock {
+    start: Option<std::time::Instant>,
+    last: u64,
+    times: [u64; 9],
+}
+
+impl ReserveClock {
+    #[inline]
+    fn new(zone: &larp_tracy::Zone) -> Self {
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = zone.on()
+            && *TRACE.get_or_init(|| std::env::var_os("LARP_TRACY_PIECES_RESERVE").is_some_and(|v| v == "1"));
+        Self { start: enabled.then(std::time::Instant::now), last: 0, times: [0; 9] }
+    }
+
+    #[inline]
+    fn mark(&mut self, stage: usize) {
+        if let Some(start) = self.start {
+            let t = start.elapsed().as_nanos() as u64;
+            self.times[stage] = t - self.last;
+            self.last = t;
+        }
+    }
+
+    fn finish(&mut self, zone: &larp_tracy::Zone, bytes: u64, freed: usize) {
+        self.mark(8);
+        if self.last >= 50_000 {
+            let [lock, settle, release, overlap, search, grow, span, piece, index] = self.times;
+            zone.text(format_args!(
+                "ns lock={lock} settle={settle} release={release} overlap={overlap} search={search} grow={grow} \
+                 span={span} piece={piece} index={index} freed={freed} bytes={bytes}"
+            ));
+        }
+    }
+}
+
 /// The title creates buffer object `object` (its vtable `vtable`, bind
 /// `bind`) over `len` bytes of memory at `system` (`gbuf_create_resource`,
 /// replaced by the front end). Memory in the arena gets a piece: its
@@ -801,37 +1174,61 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
     let (address, id) = {
+        let zone = larp_tracy::zone!("pieces: reserve GPU range");
+        let mut clock = ReserveClock::new(&zone);
         let mut g = state();
+        clock.mark(0);
         let s = g.get_or_insert_with(State::default);
+        let before = s.resting.len();
         settled_drop = s.settle();
+        let freed = before - s.resting.len();
+        clock.mark(1);
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
             s.release(old);
             add(REMADE, 1);
         }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| s.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+        clock.mark(2);
+        #[cfg(feature = "diagnostics")]
+        let inline_overlap = false;
+        #[cfg(not(feature = "diagnostics"))]
+        let inline_overlap = piece_overlap_stats_inline();
+        if inline_overlap {
+            let mut largest = None;
+            s.visit_meeting(system, system + len.max(1), |near| {
+                let bytes = (system + len).min(near.end).saturating_sub(system.max(near.start));
+                largest = Some(largest.unwrap_or(0).max(bytes));
+            });
+            if let Some(bytes) = largest {
+                add(OVER_LIVE, 1);
+                add(OVER_BYTES, bytes as u64);
+            }
+        } else {
+            let meeting = s.meeting(system, system + len.max(1));
+            if !meeting.is_empty() {
+                add(OVER_LIVE, 1);
+                let twice: usize = meeting
+                    .iter()
+                    .filter_map(|a| s.pieces.get(a))
+                    .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                    .max()
+                    .unwrap_or(0);
+                add(OVER_BYTES, twice as u64);
+                #[cfg(feature = "diagnostics")]
+                for old in &meeting {
+                    if let Some(p) = s.pieces.get(old) {
+                        made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                    }
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        clock.mark(3);
+        let Some((slot, offset, span)) = s.room(plen, &mut clock) else {
             add(REFUSED, 1);
             return None;
         };
+        clock.mark(6);
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
@@ -853,10 +1250,13 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bound: false,
             },
         );
+        clock.mark(7);
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
+            s.by_system.entry(part).or_default().push(Near { address, start: system, end: system + len });
         }
         s.by_object.insert(object, address);
+        drop(g);
+        clock.finish(&zone, plen, freed);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -908,9 +1308,15 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
-    let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    {
+        let _zone = larp_tracy::zone!("pieces: wait for pending uploads");
+        wait_for_room(len as u64);
+    }
+    let upload = {
+        let _zone = larp_tracy::zone!("pieces: get upload memory");
+        upload(len as u64)
+    };
+    let Some((buffer, offset, data, lease)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(len as u64);
@@ -918,37 +1324,69 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
-        add(UNREADABLE, 1);
+    // The system copy lies in the arena, committed where it is handed out
+    // and nothing of the runtime's views or guards' (`crate::pager`), so
+    // `crate::safecopy::read` always sent it to the kernel: read in place
+    // with a copy that fails instead of faulting, and through the kernel
+    // only if a page was gone (where that read fails too, or finds what
+    // was committed since, as before).
+    {
+        let _zone = larp_tracy::zone!("pieces: fill upload memory");
+        static STREAM_UPLOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let stream = len >= 4096 && *STREAM_UPLOADS.get_or_init(|| {
+            std::env::var_os("LARP_PIECES_STREAM_UPLOADS").is_some_and(|v| v == "1")
+        });
+        let copied = if stream {
+            // Upload heaps are mapped for write combining. Complete the
+            // stores before publishing the copy for the next submission.
+            crate::safecopy::copy_known_wc(system as *const u8, into.as_mut_ptr(), len)
+        } else {
+            crate::safecopy::copy_known(system as *const u8, into.as_mut_ptr(), len)
+        };
+        if !copied && !crate::host::read_title(system as *const u8, into) {
+            add(UNREADABLE, 1);
+        }
     }
+    let _zone = larp_tracy::zone!("pieces: enqueue upload");
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        s.with_pending(|queue| queue.uncharge(len as u64));
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
         offset,
         at: offset_in + at,
         len: len as u64,
-    });
-    HAS_COPIES.store(true, Ordering::Release);
+        upload_lease: lease,
+    };
+    s.with_pending(|queue| queue.push(id, copy));
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    if split_send() {
+        reserve(send_queue(), |queue| queue, len);
+    } else {
+        reserve(state(), |g| &mut g.get_or_insert_with(State::default).pending, len);
+    }
+}
+
+fn reserve<T>(mut g: std::sync::MutexGuard<'_, T>, queue: impl Fn(&mut T) -> &mut Pending, len: u64) {
+    let busy = |g: &mut T| {
+        let bytes = queue(g).bytes;
+        bytes > 0 && bytes + len > MOST
+    };
+    if busy(&mut g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy(&mut g) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
@@ -957,12 +1395,14 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    queue(&mut g).bytes += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+    if split_send() {
+        send_queue().uncharge(len);
+    } else if let Some(s) = state().as_mut() {
+        s.pending.uncharge(len);
     }
 }
 
@@ -974,21 +1414,30 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     {
         return Vec::new();
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
+    let (settled_drop, (copies, cancelled)) = if split_send() {
+        // Reclamation can wait while a producer owns the allocator. NEXT_REST
+        // stays due for the next take, and make always settles before reuse.
+        let mut dropped = Vec::new();
+        if NEXT_REST.load(Ordering::Acquire) <= crate::host::submissions().1
+            && let Ok(mut g) = STATE.try_lock()
+            && let Some(s) = g.as_mut()
+        {
+            dropped = s.settle();
+        }
+        (dropped, send_queue().drain())
+    } else {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return Vec::new() };
+        (s.settle(), s.pending.drain())
+    };
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
-        DRAINED.notify_all();
+    if !cancelled.is_empty() {
+        let bytes = cancelled.iter().map(|c| c.len as usize).sum();
+        crate::host::reap_now(bytes, cancelled);
     }
-    copies
+    copies.into_iter().flatten().collect()
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1112,19 +1561,27 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    readable_span(at, len, reader).0
+}
+
+/// Return the same system address together with the extent of the live
+/// piece data. Padding in the GPU allocation does not belong to the
+/// system copy. Zero means the reader must use ordinary title reads.
+pub(crate) fn readable_span(at: u64, len: u64, reader: Reader) -> (u64, usize) {
     if !holds(at, len) {
-        return at;
+        return (at, 0);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return (at, 0);
     };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    let offset = (at - a) as usize;
+    (p.system as u64 + offset as u64, p.used.saturating_sub(offset))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1507,7 +1964,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            if split_send() { send_queue().bytes } else { s.pending.bytes },
         )
     });
     tracing::debug!(

@@ -1229,6 +1229,14 @@ fn result(r: Result<(), Error>) -> HRESULT {
     }
 }
 
+/// A copy plan that failed, its copy left to the layout's walk (the first 4 are said).
+fn planned_failed(e: Error) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::info!(?e, "texture computer: a copy plan failed, the layout's walk copies instead (the first 4 are said)");
+    }
+}
+
 /// `(tiled base, plane, subresource, linear, row pitch, depth pitch)`.
 extern "system" fn copy_into(
     this: This,
@@ -1257,6 +1265,8 @@ extern "system" fn copy_into(
     let r = if let Some(shared) = c.shared() {
         let plan = shared.planes[plane as usize].mips[a.mip as usize]
             .get_or_init(|| MipCopyPlan::build(a.layout, a.mip));
+        // A plan that cannot place a row (a thick 3D layout's last rows,
+        // `Err(TooSmall)`) leaves the copy to the layout's own walk.
         plan.execute::<false>(
             a.layout,
             linear,
@@ -1266,6 +1276,10 @@ extern "system" fn copy_into(
             row as usize,
             depth as usize,
         )
+        .or_else(|e| {
+            planned_failed(e);
+            a.layout.tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+        })
     } else {
         a.layout
             .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
@@ -1282,7 +1296,19 @@ extern "system" fn copy_into(
                 "texture computer: copy into a texture failed"
             );
         } else {
-            tracing::warn!(?r, desc = ?c.desc, subresource, "texture computer: copy into a texture failed");
+            tracing::warn!(
+                ?r,
+                desc = ?c.desc,
+                subresource,
+                row,
+                depth,
+                linear_len = a.linear,
+                tiled_len = a.tiled - offset,
+                layout_size = a.layout.size,
+                need_tiled = a.layout.bytes_from(a.mip),
+                planned = c.shared().is_some(),
+                "texture computer: copy into a texture failed"
+            );
         }
     }
     result(r)
@@ -1328,6 +1354,10 @@ extern "system" fn copy_from(
             row as usize,
             depth as usize,
         )
+        .or_else(|e| {
+            planned_failed(e);
+            a.layout.detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)
+        })
     } else {
         a.layout
             .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize)

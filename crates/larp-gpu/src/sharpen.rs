@@ -213,6 +213,27 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// The title chooses HDR per dispatch. A speculative failure in either mode
+/// must leave it retryable and never disable the other mode.
+pub(crate) fn precompile(device: &ID3D12Device) -> Option<bool> {
+    if strength() <= 0.0 || crate::dlss::upscaler() != crate::dlss::DLSS || GIVEN_UP.get().is_some() {
+        return None;
+    }
+    let Some(p) = pass(device) else { return Some(false) };
+    let mut ok = true;
+    for hdr in [false, true] {
+        let slot = &p.pipelines[usize::from(hdr)];
+        if slot.get().is_none() {
+            match p.make(device, hdr) {
+                Ok(pso) => { let _ = slot.set(Some(pso)); }
+                Err(error) => tracing::warn!(hdr, %error, "NIS precompile failed, retrying on use"),
+            }
+        }
+        ok &= matches!(slot.get(), Some(Some(_)));
+    }
+    Some(ok)
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())

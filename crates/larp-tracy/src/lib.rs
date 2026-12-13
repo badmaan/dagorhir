@@ -92,6 +92,150 @@ pub fn fine() -> bool {
     }
 }
 
+#[cfg(feature = "tracy")]
+thread_local! {
+    static DRAW_PHASE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores the previous draw tracing state when an instrumented scope ends.
+pub struct DrawTrace {
+    #[cfg(feature = "tracy")]
+    previous: Option<bool>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for DrawTrace {
+    fn drop(&mut self) {
+        #[cfg(feature = "tracy")]
+        if let Some(previous) = self.previous {
+            DRAW_PHASE_ENABLED.set(previous);
+        }
+    }
+}
+
+/// Sample indirect recording across threads, including work outside phase-invocation threads.
+#[inline]
+pub fn sample_indirect_draw() -> DrawTrace {
+    #[cfg(feature = "tracy")]
+    {
+        static INDIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        thread_local! {
+            static RANDOM: std::cell::Cell<u32> = const { std::cell::Cell::new(0x23ef_3d53) };
+        }
+        if *INDIRECT.get_or_init(|| std::env::var_os("LARP_TRACY_INDIRECT_SAMPLE").is_some_and(|v| v == "1"))
+            && connected()
+            && RANDOM.with(|random| {
+                let mut next = random.get();
+                next ^= next << 13;
+                next ^= next >> 17;
+                next ^= next << 5;
+                random.set(next);
+                next & 31 == 0
+            })
+        {
+            return DrawTrace {
+                previous: Some(DRAW_PHASE_ENABLED.replace(true)),
+                _thread: std::marker::PhantomData,
+            };
+        }
+    }
+    DrawTrace {
+        #[cfg(feature = "tracy")]
+        previous: None,
+        _thread: std::marker::PhantomData,
+    }
+}
+
+/// Detailed texture events are useful in the end-of-frame phase. With
+/// global fine tracing each upload and draw would be traced as well.
+#[inline]
+pub fn mip_timing() -> bool {
+    #[cfg(feature = "tracy")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_MIP_CLOCK").is_some_and(|v| v == "1"))
+            && IN_MIP_PHASE.get()
+    }
+    #[cfg(not(feature = "tracy"))]
+    false
+}
+
+#[cfg(feature = "tracy")]
+thread_local! {
+    static IN_MIP_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Enable draw timing for a selected title phase in addition to global draw tracing.
+#[inline]
+pub fn in_draw_phase<R>(phase: u32, work: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "tracy")]
+    {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                IN_MIP_PHASE.set(self.0);
+            }
+        }
+        let _restore = Restore(IN_MIP_PHASE.replace(phase == 64));
+        static SELECTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let selected = *SELECTED.get_or_init(|| std::env::var("LARP_TRACY_DRAW_PHASE").ok()?.parse().ok());
+        let _scope = selected.map(|wanted| DrawTrace {
+            previous: Some(DRAW_PHASE_ENABLED.replace(wanted == phase)),
+            _thread: std::marker::PhantomData,
+        });
+        // Both thread-local guards must span the title call, including
+        // when mip timing alone is enabled and no draw phase is selected.
+        work()
+    }
+    #[cfg(not(feature = "tracy"))]
+    {
+        let _ = phase;
+        work()
+    }
+}
+
+/// Whether to record draw and list timing without tracing every fine zone.
+#[inline(always)]
+pub fn draws() -> bool {
+    #[cfg(feature = "tracy")]
+    {
+        static DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DRAWS.get_or_init(|| {
+            std::env::var_os("LARP_TRACY_DRAWS").is_some_and(|v| v == "1") || fine()
+        }) || DRAW_PHASE_ENABLED.get()
+    }
+    #[cfg(not(feature = "tracy"))]
+    {
+        false
+    }
+}
+
+/// Samples one in 32 descriptor stages when table timing is enabled.
+#[inline(always)]
+pub fn sample_tables() -> bool {
+    #[cfg(feature = "tracy")]
+    {
+        use std::cell::Cell;
+        static TABLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*TABLES.get_or_init(|| std::env::var_os("LARP_TRACY_TABLES").is_some_and(|v| v == "1")) || !connected() {
+            return false;
+        }
+        thread_local! {
+            static RANDOM: Cell<u32> = const { Cell::new(0xe875_0cca) };
+        }
+        RANDOM.with(|random| {
+            let mut next = random.get();
+            next ^= next << 13;
+            next ^= next >> 17;
+            next ^= next << 5;
+            random.set(next);
+            next & 31 == 0
+        })
+    }
+    #[cfg(not(feature = "tracy"))]
+    false
+}
+
 /// A zone's name, file and line ([`location!`]).
 #[cfg(feature = "tracy")]
 pub type Location = tracy_client::SpanLocation;
@@ -300,6 +444,14 @@ macro_rules! zone_fine {
 macro_rules! zone_fine {
     ($($any:tt)+) => {
         $crate::zone!($($any)+)
+    };
+}
+
+/// Runs a CPU zone when profiling draw and list recording.
+#[macro_export]
+macro_rules! zone_draw {
+    ($name:literal) => {
+        if $crate::draws() { $crate::zone!($name) } else { $crate::Zone::off() }
     };
 }
 

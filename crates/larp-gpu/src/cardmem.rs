@@ -312,6 +312,17 @@ impl BudgetCache {
 
 static BUDGET_CACHE: BudgetCache = BudgetCache::new();
 
+/// Whether to keep small retired scratch buffers. Called from the reaper,
+/// so a stale or missing snapshot must not trigger a budget query.
+pub(crate) fn cached_spare_room() -> bool {
+    let Some(s) = BUDGET_CACHE.read_snapshot() else { return false };
+    if now_ms().saturating_sub(s.updated_ms) > 500 {
+        return false;
+    }
+    let Some(f) = s.to_look(ASKED.load(Relaxed)).0 else { return false };
+    !is_high_water(f.budget, f.used, PLACED_SINCE.load(Relaxed)) && f.used < f.target()
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then (legacy path
 /// when `LARP_CARDMEM_LOW01_OPT=0`).
@@ -324,14 +335,14 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
-fn look_legacy() -> (Option<Figures>, u64) {
+fn look_legacy(host: &crate::host::Host) -> (Option<Figures>, u64) {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -370,8 +381,14 @@ pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
 /// look that gave them; under `LARP_CARDMEM_LOW01_OPT=1` (default), served
 /// lock-free from a 50 ms TTL cache with immediate >85% high-water refresh.
 fn look() -> (Option<Figures>, u64) {
+    // Upload command buffers can cause heap creation while the host is
+    // still being built. A budget query must never try to build the host
+    // recursively or cache the missing device as a real budget sample.
+    let Some(host) = crate::host::initialized(crate::host::host_cell()) else {
+        return (None, 0);
+    };
     if !low01_opt_enabled() {
-        return look_legacy();
+        return look_legacy(host);
     }
     let asked = ASKED.load(Relaxed);
     let placed = PLACED_SINCE.load(Relaxed);
@@ -387,7 +404,7 @@ fn look() -> (Option<Figures>, u64) {
             }
         },
         || {
-            let raw = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| (system, used));
+            let raw = host.video_memory().map(|[system, used, ..]| (system, used));
             let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
             (raw, heaps)
         },

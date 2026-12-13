@@ -299,13 +299,18 @@ pub(super) fn promote_current_thread(slot: CriticalSlot, bound_mask: Option<usiz
         return;
     }
     let thread = host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)();
+    // Isolate CPU-set selection from MMCSS and ideal-processor preferences.
+    static SOFT_SETS: OnceLock<bool> = OnceLock::new();
+    let soft_sets = *SOFT_SETS.get_or_init(|| std::env::var_os("LARP_MMCSS_CPU_SETS").is_none_or(|v| v != "0"));
     if let Some(p) = cached_partition(bound_mask) {
         let (ids, ideal_lp) = match slot {
             CriticalSlot::Render => (&p.critical_cpu_sets, p.ideals.render_lp),
             CriticalSlot::Relay => (&p.critical_cpu_sets, p.ideals.relay_lp),
             CriticalSlot::Submit => (&p.critical_submit_cpu_sets, p.ideals.submit_lp),
         };
-        apply_soft_cpu_sets(thread, ids);
+        if soft_sets {
+            apply_soft_cpu_sets(thread, ids);
+        }
         apply_ideal_processor(thread, ideal_lp);
     }
     register_mmcss_games(thread);

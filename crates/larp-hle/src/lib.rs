@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 pub mod hookguard;
+pub mod joinwake;
 mod host;
 pub mod mousehook;
 pub mod modules;
@@ -59,7 +60,7 @@ pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
-pub use larp_gpu::reflex;
+pub use larp_gpu::{fence, reflex};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
@@ -72,7 +73,7 @@ pub use larp_gpu::slotfree;
 pub use larp_gpu::alloc_stats;
 #[cfg(feature = "diagnostics")]
 pub use larp_gpu::tableslots;
-pub use larp_gpu::pipeline::on_pre_trim;
+pub use larp_gpu::pipeline::{on_post_prewarm, on_pre_trim};
 pub use larp_gpu::rootsize;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;

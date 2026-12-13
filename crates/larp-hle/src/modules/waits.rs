@@ -33,6 +33,7 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    let _zone = larp_tracy::zone!("title: Sleep", "+{place:#x} {ms} ms");
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
@@ -148,6 +149,7 @@ fn wait_ex_with_spin(
 
 /// The title's WaitForSingleObject, with the optional poll-before-block path.
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
+    let _zone = (timeout_ms != 0).then(|| larp_tracy::zone!("title: WaitForSingleObject"));
     wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
         host_wait_for_single_object(handle, timeout)
     })
@@ -155,6 +157,7 @@ extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
 
 /// The title's WaitForSingleObjectEx; alertable waits are never polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
+    let _zone = (timeout_ms != 0).then(|| larp_tracy::zone!("title: WaitForSingleObject"));
     wait_ex_with_spin(
         timeout_ms,
         wait_spin_us(),
@@ -165,9 +168,10 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
 
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
-    // Do not install wait hooks at all unless explicitly enabled. The default
-    // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    // Do not install wait hooks at all unless explicitly enabled (or in a
+    // profiler's build, where they are zones). The default path therefore
+    // adds no per-wait branch or atomic read.
+    if wait_spin_us() != 0 || larp_tracy::ON {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }

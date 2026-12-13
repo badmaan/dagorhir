@@ -1,53 +1,48 @@
-# Dagorhir Zen 5 RTX-50 Series Experimental v0.1
+# Dagorhir Zen 5 RTX-50 Series Experimental v0.2
 
 An experimental Windows build focused on smooth 50+ FPS gameplay and high 0.1% lows.
 
-**No game files or assets are included.** Only use with legally purchased games. Not affiliated with any third party.
+v0.2 improves downtown gameplay, reduces flickering on NVIDIA GPUs and simplifies launch.
 
-## Benchmark
+**No game files or assets included.** Use only with games you own. Not affiliated with any third party.
 
-- Tested at 4K DLSS 4 Quality (no frame generation, 60 FPS cap, Ryzen 7 9800X3D + RTX 5090 400 W): **59.90 FPS average**, **50.36 FPS 1% low**, **43.56 FPS 0.1% low** (**27.0 ms** worst single frame on a full-map 250 m/s flyover, all screenshots visually clean).
+## Downtown Benchmarks
 
-## Supported CPUs and GPUs (Which Build to Pick)
+**Series X · 4K DLSS Quality · Ray tracing on · Frame generation off**
 
-### Zen 5 Build (`Dagorhir-Zen5-RTX50-60FPS-Experimental-v0.1-Zen5`)
-Use this build **only** if your CPU is **AMD Zen 5**:
-- **Desktop:** AMD Ryzen 9000 series (9600X, 9700X, 9800X3D, 9900X, 9900X3D, 9950X, 9950X3D).
-- **Laptop / Mobile:** AMD Ryzen AI 300 series (Strix Point / Strix Halo) and Ryzen 9000HX series (Fire Range).
-- Do not use the Zen 5 build on Intel or older AMD CPUs. It uses Zen 5 instructions and will crash on non-Zen-5 CPUs.
+Ryzen 7 9800X3D + RTX 5090 · 60 FPS cap · One pass per test
 
-### Universal Build (`Dagorhir-Zen5-RTX50-60FPS-Experimental-v0.1-Universal`)
-Use this build for everything else:
-- **All Intel CPUs:** Intel Core 4th through 14th Gen, and Core Ultra 100 / 200 series.
-- **AMD Ryzen 1000 / 2000 / 3000 / 5000 / 7000 series:** Zen 1 through Zen 4.
+| Test | Build | Average FPS | 0.1% low |
+| --- | --- | ---: | ---: |
+| Regular downtown | Dagorhir v0.2 Zen5 | 52.00 | **30.91** |
+| Regular downtown | VODKA v0.7.0 | 51.24 | **17.51** |
+| Downtown explosions | Dagorhir v0.2 Zen5 | 30.56 | **19.71** |
+| Downtown explosions | VODKA v0.7.0 | 34.46 | **1.02** |
 
-### Supported GPUs
-- **Primary target:** NVIDIA GeForce RTX 50 Series (RTX 5090, 5080, 5070 Ti, 5070).
-- **Also compatible with:** NVIDIA RTX 20 / 30 / 40 Series, AMD Radeon RX 6000 / 7000 / 9000 Series, and Intel Arc (DLSS automatically falls back to FSR on non-NVIDIA GPUs).
+We dropped 32 vehicles, including eight aircraft, into downtown. VODKA’s first run after upgrading included a 1.89-second pause with optional shader waits on.
+
+## Which Build to Pick
+
+**Zen5** works only on AMD Zen 5 and Zen 5c CPUs.
+
+- **Desktop** · Ryzen 9000, including 9500F, 9600X, 9700X, 9800X3D, 9850X3D, 9900X, 9900X3D, 9950X, 9950X3D and 9950X3D2.
+- **Laptop** · Ryzen 9000HX, including 9850HX, 9955HX and 9955HX3D.
+- **Ryzen AI** · 300, 400, Max 300 and Max PRO 400 series.
+- **Workstation and server** · Threadripper 9000, Threadripper PRO 9000 WX and EPYC 9005.
+- **Handheld** · Ryzen Z2 Extreme and Ryzen AI Z2 Extreme.
+
+**Universal** · Intel Core (4th gen or newer), Core Ultra and Ryzen 1000 through 8000, including the 7800X3D.
 
 ## How to Install and Run
 
-1. Extract the release zip for your CPU into any folder (for example, `C:\Dagorhir\`). Keep `larp.exe`, `SDL3.dll`, and the `shader-replace` folder together in that folder.
-2. If you already have an existing `larp` setup with `D3D12`, `dlss`, or `fsr` folders, either copy those folders next to `larp.exe`, or extract this zip directly into that existing folder to replace the old files.
-3. Launch from PowerShell or Command Prompt (no environment variables required):
+Extract the ZIP and double-click **`larp.exe`**. If prompted, select your game’s **`.exe`** once. Dagorhir remembers it. Press **F10** for settings.
 
-```powershell
-.\larp.exe run "C:\path\to\game_scarlett_master.exe" --execute
-```
+## Upgrading from v0.1
 
-On first launch with an empty shader cache, shaders compile once before gameplay starts (a few minutes depending on your CPU). Subsequent launches load from cache in seconds.
+Close Dagorhir, extract v0.2 into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
 
-Press **F10** in game to open the settings menu.
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
-
-```powershell
-cargo build --release -p larp
-```
-
-Outputs `target\release\larp.exe` and `target\shader-replace\`. The default `.cargo/config.toml` targets `x86-64-v3` (Universal); set `RUSTFLAGS="-C target-cpu=znver5"` for the Zen 5 build.
+<details>
+<summary>Licenses and credits</summary>
 
 ## License
 
@@ -67,12 +62,15 @@ This project builds on the work of many upstream projects and contributors:
 - **GIMZZY (`gimzzylarp` 3.0 / 4.0 / 4.04, `GPL-3.0-or-later`)** - audio, water, Streamline/MFG, KBM/UI, and SIMD/BCPack work.
 - **[Ocean Drive](https://oceanport.site/SpaYco/OceanDrive)** by SpaYco (`GPL-3.0-or-later`).
 - **[larp-amd](https://github.com/iceboerg00/larp-amd)** by iceboerg00 (`GPL-3.0-or-later`) and contributors (including Bov3rs, Dyll-Dot, and MrEikka/jaxe) - AMD RDNA 2/3/4 stability and shader fixes.
-- **[Darner](https://github.com/tyr0nsur/Darner)** / **[TrustNo1/Darner](https://git.gtahub.st/TrustNo1/Darner)** (`GPL-3.0-or-later`) - mouse/keyboard bindings, 1:1 mouse camera, map/menu hooks, DualSense HID (with marquezini), button prompts, `nv-profile`, HDR10, theme, and Z-ROX controller hold (Zettrox).
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) - behavioral reference only; no GPL-2.0-only code is included in this repository.
+- **[Darner](https://github.com/tyr0nsur/Darner)** / **TrustNo1/Darner** (`GPL-3.0-or-later`) - mouse/keyboard bindings, 1:1 mouse camera, map/menu hooks, DualSense HID (with marquezini), button prompts, `nv-profile`, HDR10, theme, and Z-ROX controller hold (Zettrox).
+- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) - used as a behavioral reference only.
 
 ### Upstream Forks, Projects, and Research Credited by Upstream
+- **[Vodka](https://github.com/skuza-oss/vodka)** and LarpCity contributors for the pipeline cache manifest and GPU buffer fixes.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab and contributors.
 - **VIctory community forks:** [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), [codec-d/cool_fox](https://github.com/codec-d/cool_fox), [DexNom/VIctory](https://github.com/DexNom/VIctory), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), [advantyx/VIctyx](https://github.com/advantyx/VIctyx), [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [myokex/victory-amd](https://github.com/myokex/victory-amd), and CuteBooty/victory-8gb.
 - **Performance, streaming, and format research:** [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (lobomfz, lucalocastro), [crbns/victory-tapin](https://github.com/crbns/victory-tapin), [holdmysocks/SixNG](https://github.com/holdmysocks/SixNG) (RDS5/ETPF texture-store research), and Mitto (`drawn-pipelines.txt` hot-PSO residency design).
 - **Community forks and patches:** [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix) (weather fix), `larp-dilih` (RicerBoy / DropItLikeItsHot, console instruction patching), DelusionFix (DelusionalWizard), SAS CNF launcher (SASKOMANDO), `VIda-LARP` (Zelbrad), and [MrStuffnStuff/larp-amd-linux](https://github.com/MrStuffnStuff/larp-amd-linux) / `larp-amd-linux` (StormicK).
 - **Third-party source and runtime components:** FFmpeg (`wmaprodec.c` and `wmaprodata.h`, `LGPL-2.1-or-later` used under `GPL-3.0-or-later`), AMD D3D12 Memory Allocator (`MIT`), NVIDIA Image Scaling (`MIT`), Mesa / Valve Corporation and AMD `addrlib` (`MIT`), Xbox2Windows (`MIT`), `iced_x86` (`MIT`), SDL3 (`zlib`), Microsoft D3D12 Agility SDK, NVIDIA Streamline/DLSS/Reflex, AMD FidelityFX SDK, and MFG Unlocker by dashdogy (`MIT` / Intel XeSS terms).
+
+</details>

@@ -233,14 +233,19 @@ PSOut main(PSInput input)
                     uint box_idx = raw_0320.Load(buf_addr(base_0320, obj_off + 4u + (bi << 2u)));
                     uint boff = box_idx * 84u;
 
-                    // 5 contiguous LDG.E.128 loads replacing 20 scalar loads.
+                    // 5 contiguous LDG.E.128 loads replacing 20 scalar loads; early-skip disabled
+                    // clip-boxes (voxel_off == 0xffffffffu) before fetching w1..w4 and evaluating SDF.
                     float4 w0 = raw_08e0.Load<float4>(buf_addr(base_08e0, boff));
+                    uint   voxel_off = asuint(w0.x);
+                    if (voxel_off == 0xffffffffu)
+                    {
+                        continue;
+                    }
                     float4 w1 = raw_08e0.Load<float4>(buf_addr(base_08e0, boff + 16u));
                     float4 w2 = raw_08e0.Load<float4>(buf_addr(base_08e0, boff + 32u));
                     float4 w3 = raw_08e0.Load<float4>(buf_addr(base_08e0, boff + 48u));
                     float4 w4 = raw_08e0.Load<float4>(buf_addr(base_08e0, boff + 64u));
 
-                    uint   voxel_off = asuint(w0.x);
                     float3 m_r0 = w0.yzw;
                     float3 box_org = float3(w1.x, w2.x, w3.x);
                     float3 m_r1 = w1.yzw;
@@ -289,7 +294,7 @@ PSOut main(PSInput input)
                         dist = sqrt(mad(ez, ez, mad(ey, ey, ex * ex)));
                     }
 
-                    if (voxel_off != 0xffffffffu && dist <= max_dist)
+                    if (dist <= max_dist)
                     {
                         hit_box  = true;
                         hit_dist = dist;

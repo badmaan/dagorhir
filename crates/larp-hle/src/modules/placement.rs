@@ -274,6 +274,33 @@ pub fn start() {
         larp_gpu::queue::on_submit_thread(promote_title_submit_thread);
         larp_gpu::reflex::on_render_thread(promote_title_render_thread);
     }
+    if record_priority().is_some() {
+        larp_gpu::list::on_record_thread(record_thread);
+    }
+}
+
+/// The thread priority (`SetThreadPriority`'s) given to each title thread that records lists, at its first list
+/// reset: `THREAD_PRIORITY_TIME_CRITICAL`, or `LARP_RECORD_PRIORITY` (-2 to 2 or 15; `off` leaves the title's).
+/// Unbound, the title's threads all compete for all the processors, where on the console its masks kept them apart,
+/// and its threads at `THREAD_PRIORITY_HIGHEST` take the processors from the recording threads (`NORMAL` and
+/// below), which the frame waits for (flythrough: 42.6 -> 46.6 FPS, CPU busy 22.2 -> 20.5 ms).
+fn record_priority() -> Option<i32> {
+    static P: OnceLock<Option<i32>> = OnceLock::new();
+    *P.get_or_init(|| match std::env::var("LARP_RECORD_PRIORITY") {
+        Err(_) => Some(15),
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+        Ok(v) => v.trim().parse::<i32>().ok().filter(|p| (-2..=2).contains(p) || *p == 15),
+    })
+}
+
+/// [`record_priority`] for the current thread, unless it was promoted as a critical thread already.
+fn record_thread() {
+    if CRITICAL_RUNTIME_PROMOTED.with(std::cell::Cell::get) {
+        return;
+    }
+    let Some(p) = record_priority() else { return };
+    let thread = host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)();
+    let _ = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, p);
 }
 
 /// The processors the title's threads and the layer's frame threads are

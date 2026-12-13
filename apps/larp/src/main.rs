@@ -1,7 +1,4 @@
-//! `larp`: the command-line front end.
-//!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! `larp`: Windows launcher and command-line front end.
 
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
@@ -20,6 +17,7 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod hud_virtual;
+mod image_residency;
 mod inspect;
 mod mips;
 mod mods;
@@ -193,6 +191,60 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[cfg(windows)]
+fn configured_game(dir: &std::path::Path) -> Option<PathBuf> {
+    let manifest = std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok()?;
+    let (_, entry) = manifest.split_once("<Executable Name=\"")?;
+    let (name, _) = entry.split_once('"')?;
+    let file = std::path::Path::new(name);
+    if file.file_name()? != file.as_os_str() || !file.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let path = dir.join(file);
+    path.is_file().then_some(path)
+}
+
+#[cfg(windows)]
+fn launch_options() -> Result<Option<Cli>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::{Win32::UI::Controls::Dialogs::*, core::w};
+
+    if std::env::args_os().nth(1).is_some() {
+        return Ok(Some(Cli::parse()));
+    }
+    let launch = |exe: OsString| {
+        Cli::parse_from(["larp".into(), "run".into(), exe, "--execute".into()])
+    };
+    let cfg = larp_core::Config::load()?;
+    if let Some(exe) = std::fs::read_to_string(cfg.data_dir.join("last-game.txt"))
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .or_else(|| configured_game(cfg.game_dir.as_deref()?))
+        .or_else(|| configured_game(std::env::current_exe().ok()?.parent()?))
+    {
+        return Ok(Some(launch(exe.into_os_string())));
+    }
+    let mut path = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrTitle: w!("Dagorhir - Choose your game executable"),
+        lpstrFilter: w!("Game executable (*.exe)\0*.exe\0"),
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    // SAFETY: the UTF-16 buffer and filters live through this synchronous dialog.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        anyhow::ensure!(error == 0, "Cannot open the file picker ({error:#x})");
+        return Ok(None);
+    }
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    Ok(Some(launch(OsString::from_wide(&path[..end]))))
+}
+
 fn main() -> Result<()> {
     // Hardcode proven shader translator settings before any worker threads
     // spawn so out-of-the-box zero-env-var launches match the warmed cache key
@@ -210,14 +262,18 @@ fn main() -> Result<()> {
     let diag_alloc_count = diag_alloc::configure();
     larp_hle::on_pre_trim(mimalloc_opt::collect_force);
     agility::choose();
-    larp_core::logging::init();
+    let _log = larp_core::logging::init();
     #[cfg(feature = "diagnostics")]
     mimalloc_report.log(Some(diag_alloc_count));
     #[cfg(not(feature = "diagnostics"))]
     mimalloc_report.log(None);
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
+    #[cfg(windows)]
+    let Some(cli) = launch_options()? else { return Ok(()) };
+    #[cfg(not(windows))]
     let cli = Cli::parse();
+
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -299,7 +355,7 @@ fn main() -> Result<()> {
             } else if let Some(mb) = mb {
                 nvprofile::install(mb, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }

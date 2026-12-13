@@ -709,7 +709,7 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
-        XAsyncComplete(block, E_ABORT, 0);
+        complete_call(call, block, E_ABORT, 0);
     }
 }
 
@@ -888,7 +888,8 @@ pub fn pending_with(
         inner: Mutex::new((Some(Box::new(work)), Vec::new())),
         cleaned: AtomicBool::new(false),
     });
-    let context = Arc::into_raw(state);
+    // Cancellation may release the published call before OP_BEGIN takes its own reference.
+    let context = Arc::into_raw(state.clone());
     let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.

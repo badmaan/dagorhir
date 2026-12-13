@@ -8,7 +8,7 @@
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
-use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, USER_TABLE_ENTRY, USER_TABLE_SHIFT};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -244,6 +244,27 @@ impl GraphicsState {
         true
     }
 
+    /// The title also creates single-target versions of its deferred mesh passes.
+    /// Only modify a separately reconstructed recipe. The original stays intact.
+    pub(super) fn single_target_mesh(&mut self) -> bool {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM as RGBA, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB as SRGB,
+            DXGI_FORMAT_R16G16_FLOAT as RG, DXGI_FORMAT_UNKNOWN as NONE,
+        };
+        if self.targets.NumRenderTargets != 6
+            || self.depth_format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            || self.samples.Count != 1
+            || !matches!(self.depth.StencilWriteMask, 0 | 0xff)
+            || !matches!(self.targets.RTFormats, [SRGB, RGBA, RGBA, RGBA, RGBA | RG, RGBA, NONE, NONE])
+        {
+            return false;
+        }
+        self.targets.NumRenderTargets = 1;
+        self.targets.RTFormats[1..].fill(DXGI_FORMAT_UNKNOWN);
+        self.depth_format = DXGI_FORMAT_D16_UNORM;
+        true
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
@@ -367,7 +388,9 @@ pub(crate) struct Stage {
     /// `root_srvs`.
     pub(crate) root_view_mask: u64,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
+    /// Read masks that depend on the other stages of this pipeline.
+    pub(crate) later_reads: Vec<Vec<u64>>,
 }
 
 /// Whether root SRV `slot` holds a layer-managed binding rather than a
@@ -384,8 +407,11 @@ pub(crate) fn is_internal_srv(slot: u8) -> bool {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    pub(crate) user_words: Box<[UserWords]>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// The shader still addresses some view-table words through a GPU SRV.
+    pub(crate) lists_srv: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -401,11 +427,53 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// One per table when every view table uses only fixed reads, otherwise empty.
+    pub(crate) fixed_tables: Box<[FixedTable]>,
+}
+
+/// Contiguous title constants become a slice copy. The other words retain
+/// their emission order, including repeated destinations in replacement shaders.
+pub(crate) enum UserWords {
+    Constants { slot: u8, src: u32, dst: u32, len: u32 },
+    Table { slot: u8, dst: u32 },
+    ViewBias { slot: u8, dst: u32 },
+    Host { kind: u32, slot: u8, dword: u32, dst: u32 },
+    Root(larp_shader::emit::UserData),
+}
+
+impl UserWords {
+    fn plan(words: &[larp_shader::emit::UserData]) -> Box<[Self]> {
+        use larp_shader::RootType;
+        use larp_shader::emit::USER_VIEW_BIAS;
+        let mut ops = Vec::new();
+        for &word in words {
+            let larp_shader::emit::UserData { index: dst, slot, root, dword } = word;
+            if root == RootType::Constants
+                && let Some(Self::Constants { slot: previous, src, dst: first, len }) = ops.last_mut()
+                && *previous == slot
+                && src.checked_add(*len) == Some(dword)
+                && first.checked_add(*len) == Some(dst)
+            {
+                *len += 1;
+                continue;
+            }
+            ops.push(match root {
+                RootType::Constants => Self::Constants { slot, src: dword, dst, len: 1 },
+                RootType::Table => Self::Table { slot, dst },
+                RootType::Other(USER_VIEW_BIAS) => Self::ViewBias { slot, dst },
+                RootType::Other(kind) => Self::Host { kind, slot, dword, dst },
+                _ => Self::Root(word),
+            });
+        }
+        ops.into_boxed_slice()
+    }
 }
 
 /// One table of a [`Plan`].
 pub(crate) struct TablePlan {
     pub(crate) slot: u8,
+    /// Table entry, user-data destination and whether to bind its byte bias.
+    pub(crate) inline_entries: Vec<(u32, u32, bool)>,
     /// Its used-resource entries.
     pub(crate) used: Vec<larp_shader::UsedResource>,
     /// The kind the stage names entry k as (its first used-resource entry
@@ -433,7 +501,61 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+/// A fixed read set fits two words for the common lighting and water tables.
+/// Keep the slot, reach, reads and intersection with slot-only views together.
+/// Descriptor records, their layout and their lifetime still come from the live table.
+pub(crate) struct FixedTable {
+    pub(crate) slot: u8,
+    pub(crate) reach: u8,
+    pub(crate) every_slot: bool,
+    named: [u64; 2],
+    pub(crate) views: [u64; 2],
+}
+
+impl FixedTable {
+    fn of(table: &TablePlan) -> Option<Self> {
+        if table.named.len() > 128 || !table.indexed.is_empty() || !table.half_dwords.is_empty()
+            || !table.inline_entries.is_empty()
+        {
+            return None;
+        }
+        let mut named = [0; 2];
+        named[..table.named_bits.len()].copy_from_slice(&table.named_bits);
+        let mut views = named;
+        if !table.every_slot {
+            for (index, word) in views.iter_mut().enumerate() {
+                *word &= table.slot_bits.get(index).copied().unwrap_or(0);
+            }
+        }
+        Some(Self { slot: table.slot, reach: table.named.len() as u8, every_slot: table.every_slot, named, views })
+    }
+
+    #[inline]
+    pub(crate) fn named_bits(&self) -> &[u64] {
+        &self.named[..usize::from(self.reach).div_ceil(64)]
+    }
+
+    fn for_stage(tables: &[TablePlan]) -> Box<[Self]> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if cfg!(feature = "diagnostics") || !*ENABLED.get_or_init(|| {
+            std::env::var_os("LARP_COMPACT_STAGE_TABLES").is_none_or(|v| v == "1")
+        }) {
+            return Box::default();
+        }
+        tables.iter().map(Self::of).collect::<Option<Box<[_]>>>().unwrap_or_default()
+    }
+}
+
 impl Plan {
+    fn shared(t: &Translated) -> Arc<Plan> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var_os("LARP_CACHE_SHADER_BIND_PLANS").is_some_and(|value| value == "1")) {
+            t.bind_plan.get_or_init(|| Arc::new(Self::of(t))).clone()
+        } else {
+            Arc::new(Self::of(t))
+        }
+    }
+
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
@@ -454,13 +576,13 @@ impl Plan {
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
-            .filter(|u| u.root == RootType::Table)
+            .filter(|u| matches!(u.root, RootType::Table | RootType::Other(USER_TABLE_ENTRY | USER_TABLE_SHIFT)))
             .map(|u| u.slot)
             .chain(table_used.iter().map(|u| u.slot))
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<_> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -472,9 +594,21 @@ impl Plan {
                     }
                     named[k].get_or_insert(u.kind);
                 }
+                let inline_entries: Vec<_> = host.user_data.iter()
+                    .filter(|u| matches!(u.root, RootType::Other(USER_TABLE_ENTRY | USER_TABLE_SHIFT)) && u.slot == slot)
+                    .map(|u| (u.dword, u.index, u.root == RootType::Other(USER_TABLE_SHIFT)))
+                    .collect();
+                for &(k, _, _) in &inline_entries {
+                    if named.len() <= k as usize {
+                        named.resize(k as usize + 1, None);
+                    }
+                }
                 let mut named_bits = vec![0u64; named.len().div_ceil(64)];
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
+                }
+                for &(k, _, _) in &inline_entries {
+                    named_bits[k as usize / 64] |= 1 << (k % 64);
                 }
                 let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
@@ -482,6 +616,7 @@ impl Plan {
                 halves.dedup();
                 TablePlan {
                     slot,
+                    inline_entries,
                     used,
                     named,
                     named_bits,
@@ -511,12 +646,20 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            user_words: if crate::draw::planned_user_words_enabled() {
+                UserWords::plan(&host.user_data)
+            } else {
+                Box::default()
+            },
+            lists: host.root_srvs.contains(&SLOT_TABLES)
+                || host.user_data.iter().any(|u| matches!(u.root, RootType::Other(USER_TABLE_ENTRY | USER_TABLE_SHIFT))),
+            lists_srv: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
             structure_user,
             table_used,
+            fixed_tables: FixedTable::for_stage(&tables),
             tables,
         }
     }
@@ -534,11 +677,147 @@ impl Stage {
     }
 }
 
+/// Distinguish first use from a slow rebind to an already active object.
+/// Count actual title binds before Tracy attaches as well. Startup prebinds
+/// use their private list directly and never increment this count.
+pub(crate) struct MeshBindClock {
+    ordinal: std::sync::atomic::AtomicU64,
+    completed: std::sync::atomic::AtomicU64,
+    late: bool,
+    trace: bool,
+}
+
+impl MeshBindClock {
+    pub(crate) fn late_probe() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !cfg!(feature = "diagnostics")
+            && std::env::var_os("LARP_MESH_LATE_PROBE").is_some_and(|v| v == "1"))
+    }
+
+    fn selected(stages: &[Stage], quad: bool) -> Option<Box<Self>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *ON.get_or_init(|| std::env::var_os("LARP_MESH_BIND_CLOCK").is_some_and(|v| v == "1"))
+            && matches!(stages.last().map(|s| s.shader.hash.as_str()),
+                Some("4fb658bc796985d3" | "1af4a50c7fb40c97" | "4cde906781d9b043"));
+        let late = Self::late_probe() && !quad && matches!(stages, [m, p]
+            if m.shader.hash == "5a801f1f568c7abd" && p.shader.hash == "4fb658bc796985d3");
+        (trace || late).then(|| Box::new(Self {
+            ordinal: Default::default(), completed: Default::default(), late, trace,
+        }))
+    }
+
+    pub(crate) fn late_target(&self) -> bool {
+        self.late
+    }
+
+    // Only an idle hint. The title never waits on a private probe.
+    pub(crate) fn late_ordinal(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::Acquire;
+        let done = self.completed.load(Acquire);
+        (self.late && self.ordinal.load(Acquire) == done).then_some(done)
+    }
+
+    pub(crate) fn cycles() -> Option<u64> {
+        #[link(name = "kernel32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        }
+        let mut n = 0;
+        // SAFETY: the current thread pseudo-handle and a writable counter.
+        let ok = unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut n) };
+        (ok != 0).then_some(n)
+    }
+
+    pub(crate) fn start(&self) -> (u64, Option<u64>, std::time::Instant) {
+        let ordinal = self.ordinal.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        (ordinal, if self.trace { Self::cycles() } else { None }, std::time::Instant::now())
+    }
+
+    pub(crate) fn finish(p: &HostPipeline, start: (u64, Option<u64>, std::time::Instant), bundled: bool) {
+        use windows::core::Interface;
+        let (ordinal, before, at) = start;
+        let ns = at.elapsed().as_nanos() as u64;
+        let Some(clock) = p.mesh_clock.as_ref() else { return };
+        if clock.late {
+            clock.completed.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        if ordinal > 2 && ns < 60_000 {
+            return;
+        }
+        let cycles = before.and_then(|a| Self::cycles()?.checked_sub(a));
+        let shader = p.stages.last().map_or("none", |s| s.shader.hash.as_str());
+        let pso = p.pso.as_raw() as usize;
+        if ordinal <= 2 {
+            tracing::info!(shader, pso, ordinal, bundled, ns, ?cycles, frame = crate::frame::current(), "first mesh binds");
+        } else if clock.late {
+            tracing::info!(shader, pso, ordinal, ns, ?cycles, frame = crate::frame::current(), "late mesh title bind");
+        }
+        if larp_tracy::connected() {
+            let z = larp_tracy::zone!("draw: mesh bind ordinal");
+            z.text(format_args!("{shader} {pso:x} {ordinal} {bundled} {ns} {}", cycles.unwrap_or(0)));
+        }
+    }
+}
+
+/// Immutable and private to one host PSO. No arguments, roots, heaps or
+/// GPU addresses are recorded, so a closed list can be used concurrently.
+pub(crate) struct MeshStateBundle {
+    pub(crate) commands: ID3D12GraphicsCommandList,
+    pub(crate) allocator: ID3D12CommandAllocator,
+}
+
+fn mesh_state_bundle(
+    device: &ID3D12Device, pso: &ID3D12PipelineState, stages: &[Stage], quad: bool,
+) -> Option<Box<MeshStateBundle>> {
+    let [mesh, pixel] = stages else { return None };
+    let pair = (mesh.shader.hash.as_str(), pixel.shader.hash.as_str());
+    if !matches!(
+        pair,
+        ("04b9be3756e8f41c", "1af4a50c7fb40c97")
+            | ("5a801f1f568c7abd", "4fb658bc796985d3")
+            | ("8c8f0165ddd5199d", "4cde906781d9b043")
+    ) {
+        return None;
+    }
+    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let &(enabled, clock) = MODE.get_or_init(|| {
+        let on = |key| std::env::var_os(key).is_some_and(|v| v == "1");
+        (!cfg!(feature = "diagnostics") && on("LARP_MESH_STATE_BUNDLES"), on("LARP_INDIRECT_CLOCK"))
+    });
+    let record = || -> windows::core::Result<_> {
+        // SAFETY: new allocator and list of the same type. The parent
+        // pipeline and every list using it retain these objects and the PSO.
+        unsafe {
+            let ty = D3D12_COMMAND_LIST_TYPE_BUNDLE;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(ty)?;
+            let commands: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, ty, &allocator, None::<&ID3D12PipelineState>)?;
+            commands.SetPipelineState(pso);
+            commands.Close()?;
+            Ok(Box::new(MeshStateBundle { commands, allocator }))
+        }
+    };
+    let bundle = if enabled {
+        record().map_err(|error| tracing::warn!(%error, ?pair, "mesh state bundle refused")).ok()
+    } else {
+        None
+    };
+    if clock {
+        tracing::info!(
+            ?pair, quad, pso = ?windows::core::Interface::as_raw(pso), frame = crate::frame::current(),
+            bundled = bundle.is_some(), "mesh state PSO ready"
+        );
+    }
+    bundle
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    pub(crate) mesh_state: Option<Box<MeshStateBundle>>,
+    pub(crate) mesh_clock: Option<Box<MeshBindClock>>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -567,9 +846,31 @@ pub(crate) struct HostPipeline {
     /// Precomputed immutables for `can_reuse_bind` and `can_partial_bind` (O(1) per-draw load).
     pub(crate) reuse_bind: bool,
     pub(crate) partial_bind: bool,
+    /// Fixed launch metadata for direct and indirect compute dispatch.
+    pub(crate) dispatch: Option<Dispatch>,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+pub(crate) struct Dispatch {
+    pub(crate) threads: Option<[u32; 3]>,
+    pub(crate) base: Option<(u32, u32)>,
+    pub(crate) bound: Option<crate::indirect::Bound>,
+}
+
+impl Dispatch {
+    fn of(stage: &Stage) -> Self {
+        let translated = stage.translated();
+        let threads = translated.threads.filter(|group| !group.contains(&0));
+        let base = stage.user_data.and_then(|(param, _)| {
+            translated.host.user_data.iter()
+                .find(|word| word.root == larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE))
+                .map(|word| (param, word.index))
+        });
+        let bound = base.and_then(|_| crate::indirect::bounded(&stage.shader.hash));
+        Self { threads, base, bound }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -584,24 +885,73 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    fn plan_shared_reads(stages: &mut [Stage]) {
+        use larp_shader::{ResourceType, RootType};
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if stages.len() < 2 || cfg!(feature = "diagnostics")
+            || !*ENABLED.get_or_init(|| {
+                std::env::var_os("LARP_PIPELINE_SHARED_TABLE_READS").is_some_and(|value| value == "1")
+            })
+            || stages.iter().any(|stage| {
+                let program = stage.translated();
+                program.stores || program.stores_images || stage.plan.memory || stage.plan.structures
+                    || !stage.root_uavs.is_empty()
+                    || program.used.iter().any(|used| used.root == RootType::Table && used.kind == ResourceType::Uav)
+            })
+        {
+            return;
+        }
+        for index in 0..stages.len() - 1 {
+            let (through, later) = stages.split_at_mut(index + 1);
+            let stage = &mut through[index];
+            if !stage.plan.lists {
+                continue;
+            }
+            let mut masks = Vec::with_capacity(stage.plan.tables.len());
+            for table in &stage.plan.tables {
+                let mut reads = Vec::new();
+                for later_stage in later.iter().filter(|stage| stage.plan.lists) {
+                    let Some(later_table) = later_stage.plan.tables.iter().find(|other| other.slot == table.slot) else { continue };
+                    if reads.len() < later_table.named_bits.len() {
+                        reads.resize(later_table.named_bits.len(), 0);
+                    }
+                    for (shared, next) in reads.iter_mut().zip(&later_table.named_bits) {
+                        *shared |= next;
+                    }
+                }
+                for (shared, own) in reads.iter_mut().zip(&table.named_bits) {
+                    *shared &= !own;
+                }
+                while reads.last() == Some(&0) {
+                    reads.pop();
+                }
+                masks.push(reads);
+            }
+            stage.later_reads = masks;
+        }
+    }
+
     fn compute_bind_flags(compute: bool, stages: &[Stage]) -> (bool, bool) {
-        let reuse = !compute
-            && stages.iter().all(|stage| {
-                !stage.translated().stores
-                    && !stage.plan.memory
-                    && !stage.plan.structures
-                    && !stage.walks_listed
-                    && !stage.heap_structures
-                    && stage.root_uavs.is_empty()
-            });
-        let partial = reuse
+        let reuse = stages.iter().all(|stage| {
+            let program = stage.translated();
+            !program.stores
+                && !stage.plan.memory
+                && !stage.plan.structures
+                && !stage.walks_listed
+                && !stage.heap_structures
+                && stage.root_uavs.is_empty()
+                && (!compute || (!program.stores_images
+                    && stage.root_srvs.iter().all(|&(slot, _)| slot != larp_shader::emit::SLOT_STRIDES)
+                    && program.used.iter().all(|used| used.kind != larp_shader::ResourceType::Uav)))
+        });
+        let partial = !compute && reuse
             && stages
                 .iter()
                 .all(|stage| stage.plan.tables.iter().all(|table| table.indexed.is_empty()));
         (reuse, partial)
     }
 
-    /// Whether consecutive graphics draws using this pipeline with unchanged
+    /// Whether consecutive draws or dispatches using this pipeline with unchanged
     /// host list, bindings, descriptors, and buffers can safely reuse the
     /// prior `State::bind` setup without re-recording root arguments or
     /// scanning descriptor tables.
@@ -709,11 +1059,12 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: translated.replaced && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 user_slot_mask,
                 root_view_mask,
-                plan: Plan::of(translated),
+                plan: Plan::shared(translated),
+                later_reads: Vec::new(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -836,14 +1187,16 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        let dxil = |i: usize| {
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(&[][..], |t| &t.host.dxil[..])
+        };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            let bytes = dxil(i);
+            if bytes.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+            }
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -852,7 +1205,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -878,9 +1231,12 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let (reuse_bind, partial_bind) = Self::compute_bind_flags(true, &bound);
+            let dispatch = bound.first().map(Dispatch::of);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                mesh_state: None,
+                mesh_clock: None,
                 pso,
                 root,
                 stages: bound,
@@ -894,6 +1250,7 @@ impl HostPipeline {
                 quad_stage: false,
                 reuse_bind,
                 partial_bind,
+                dispatch,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -924,7 +1281,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0), dxil(1)],
                 &state,
             );
             // Before the host compiles it: a crash in the driver's compiler
@@ -942,10 +1299,13 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            Self::plan_shared_reads(&mut bound);
             let (reuse_bind, partial_bind) = Self::compute_bind_flags(false, &bound);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                mesh_state: mesh_state_bundle(&host.device, &pso, &bound, quad),
+                mesh_clock: MeshBindClock::selected(&bound, quad),
                 pso,
                 root,
                 stages: bound,
@@ -959,6 +1319,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 reuse_bind,
                 partial_bind,
+                dispatch: None,
                 card_name: std::sync::OnceLock::new(),
             });
         }
@@ -1014,13 +1375,13 @@ impl HostPipeline {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[dxil(0), dxil(1), &gs[..]],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0), dxil(1)],
                 &state,
             ),
         };
@@ -1074,10 +1435,13 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        Self::plan_shared_reads(&mut bound);
         let (reuse_bind, partial_bind) = Self::compute_bind_flags(false, &bound);
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            mesh_state: None,
+            mesh_clock: None,
             pso,
             root,
             stages: bound,
@@ -1090,6 +1454,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             reuse_bind,
             partial_bind,
+            dispatch: None,
             card_name: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
@@ -1330,16 +1695,84 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
+fn root_signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_CACHE_ROOT_LAYOUTS").is_some_and(|value| value == "1")) {
+        return serialize_root_signature(device, params, samplers, compute);
     }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+    use std::sync::{LazyLock, RwLock};
+    use windows::core::Interface;
+    type CachedLayout = (ID3D12RootSignature, Vec<u8>);
+    type Layouts = std::collections::HashMap<Vec<u32>, CachedLayout>;
+    static CACHE: LazyLock<RwLock<Layouts>> = LazyLock::new(Default::default);
+    let Some(key) = root_layout_key(device.as_raw() as usize, params, samplers, compute) else {
+        return serialize_root_signature(device, params, samplers, compute);
+    };
+    if let Some(cached) = CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(cached.clone());
+    }
+    let made = serialize_root_signature(device, params, samplers, compute)?;
+    let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cache.get(&key) {
+        return Ok(cached.clone());
+    }
+    // The root retains its device, so the pointer in the key remains unique.
+    if cache.len() < 4096 {
+        cache.insert(key, made.clone());
+    }
+    Ok(made)
 }
 
-fn root_signature(
+fn root_layout_key(
+    device: usize,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> Option<Vec<u32>> {
+    let mut key = Vec::with_capacity(5 + params.len() * 5 + samplers.len() * 13);
+    key.extend([device as u32, (device as u64 >> 32) as u32, u32::from(compute), params.len() as u32, samplers.len() as u32]);
+    for p in params {
+        key.extend([p.ParameterType.0 as u32, p.ShaderVisibility.0 as u32]);
+        // SAFETY: run builds these parameters and keeps the boxed ranges live.
+        unsafe {
+            match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let c = p.Anonymous.Constants;
+                    key.extend([c.ShaderRegister, c.RegisterSpace, c.Num32BitValues]);
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let t = p.Anonymous.DescriptorTable;
+                    if t.NumDescriptorRanges != 1 || t.pDescriptorRanges.is_null() {
+                        return None;
+                    }
+                    let r = &*t.pDescriptorRanges;
+                    key.extend([r.RangeType.0 as u32, r.NumDescriptors, r.BaseShaderRegister, r.RegisterSpace,
+                        r.Flags.0 as u32, r.OffsetInDescriptorsFromTableStart]);
+                }
+                D3D12_ROOT_PARAMETER_TYPE_CBV | D3D12_ROOT_PARAMETER_TYPE_SRV | D3D12_ROOT_PARAMETER_TYPE_UAV => {
+                    let d = p.Anonymous.Descriptor;
+                    key.extend([d.ShaderRegister, d.RegisterSpace, d.Flags.0 as u32]);
+                }
+                _ => return None,
+            }
+        }
+    }
+    for s in samplers {
+        key.extend([
+            s.Filter.0 as u32, s.AddressU.0 as u32, s.AddressV.0 as u32, s.AddressW.0 as u32,
+            s.MipLODBias.to_bits(), s.MaxAnisotropy, s.ComparisonFunc.0 as u32, s.BorderColor.0 as u32,
+            s.MinLOD.to_bits(), s.MaxLOD.to_bits(), s.ShaderRegister, s.RegisterSpace, s.ShaderVisibility.0 as u32,
+        ]);
+    }
+    Some(key)
+}
+
+fn serialize_root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
@@ -1382,6 +1815,37 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((cached_root(device, bytes)?, bytes.to_vec()))
     }
+}
+
+/// Retain an identical serialized root signature for PSOs on the same device.
+fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, OnceLock, RwLock};
+    use windows::core::Interface;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_CACHE_HOST_ROOT_SIGNATURES").is_some_and(|value| value == "1")) {
+        // SAFETY: `bytes` is the serializer's complete output.
+        return unsafe { device.CreateRootSignature(0, bytes) };
+    }
+    type Roots = HashMap<usize, HashMap<Vec<u8>, ID3D12RootSignature>>;
+    static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
+    let key = device.as_raw() as usize;
+    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|roots| roots.get(bytes)) {
+        return Ok(root.clone());
+    }
+    // SAFETY: same serialized bytes. The device call holds no cache lock.
+    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+    let roots = roots.entry(key).or_default();
+    if let Some(root) = roots.get(bytes) {
+        return Ok(root.clone());
+    }
+    // A live root signature retains its device. The bounded cache keeps
+    // that reference, so its address cannot be reused by another device.
+    if roots.len() < 4096 {
+        roots.insert(bytes.to_vec(), made.clone());
+    }
+    Ok(made)
 }
