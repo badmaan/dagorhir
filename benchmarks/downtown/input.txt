@@ -1,0 +1,25 @@
+# start 265
+256.000000s stick r 0.5 0
+257.000000s stick r 0 0
+260.000000s stick r -0.5 0
+260.100000s stick r 0 0
+265.000000s stick r 0.4 0
+265.000000s trigger l 1
+265.340000s stick r 1 0
+265.450000s trigger r 1
+272.000000s stick r 0.93 0
+274.520000s stick r 0.865 0
+275.320000s stick r 0.93 0
+280.095000s stick r -1 0
+281.153000s stick r -1 -0.23
+281.330883s stick r -1 0
+284.916000s stick r -1 -0.23
+285.093883s stick r -1 0
+289.000000s stick r 1 0
+293.628000s stick r 1 -0.23
+293.805883s stick r 1 0
+297.354000s stick r 1 -0.23
+297.531883s stick r 1 0
+300.600000s trigger r 0
+301.000000s stick r 0 0
+301.000000s trigger l 0
