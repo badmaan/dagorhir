@@ -250,7 +250,7 @@ enum Step {
     Constants { compute: bool, slot: u32, offset: u32, count: u8, words: [u32; 8] },
     Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
     Indexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
-    Mesh(u32),
+    Mesh([u32; 3]),
     Dispatch { x: u32, y: u32, z: u32, threads: bool },
     Indirect(IndirectStep),
 }
@@ -288,7 +288,7 @@ impl Step {
             Self::Indexed { indices, instances, first, base, first_instance } => {
                 state.draw_indexed(host, indices, instances, first, base, first_instance);
             }
-            Self::Mesh(x) => state.dispatch_mesh(host, x),
+            Self::Mesh(groups) => state.dispatch_mesh(host, groups),
             Self::Dispatch { x, y, z, threads } => state.dispatch(host, x, y, z, threads),
             Self::Indirect(step) => step.run(host, state),
             Self::Callback(..) => unreachable!(),
@@ -3718,22 +3718,22 @@ mod state {
             record(this, move |_, list, s| s.dispatch(list, x, y, z, threads));
         }
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         let _spike_list = crate::host::spike_diag_timer_list_rec();
         super::count_draw();
-        if y * z != 1 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
-        }
+        mesh(this, [x, y, z]);
+    }
+
+    fn mesh(this: This, groups: [u32; 3]) {
         if packed_steps() {
-            record_packed(this, Step::Mesh(x));
+            record_packed(this, Step::Mesh(groups));
         } else {
-            record(this, move |_, list, s| s.dispatch_mesh(list, x));
+            record(this, move |_, list, s| s.dispatch_mesh(list, groups));
         }
     }
+
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
@@ -3748,11 +3748,7 @@ mod state {
             super::IndirectStep::mesh(indirect).record(this);
             return;
         }
-        if packed_steps() {
-            record_packed(this, Step::Mesh(x));
-        } else {
-            record(this, move |_, list, s| s.dispatch_mesh(list, x));
-        }
+        mesh(this, [x, 1, 1]);
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,

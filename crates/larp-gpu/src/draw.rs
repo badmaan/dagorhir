@@ -8782,9 +8782,7 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, [x, y, z]: [u32; 3]) {
         if self.masked_out() {
             return;
         }
@@ -8803,7 +8801,7 @@ impl State {
             {
                 list.before_gpu_work();
                 #[cfg(feature = "diagnostics")]
-                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                list.note_op(|| self.op_text(format!("mesh {x} {y} {z}"), false));
                 #[cfg(not(feature = "diagnostics"))]
                 list.note_program(|| self.program_text("mesh"));
                 #[cfg(feature = "diagnostics")]
@@ -8811,10 +8809,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 let cells = self.cells_before(list);
                 #[cfg(feature = "diagnostics")]
-                let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                let recorded = self.record_before(list, false, || format!("mesh {x} {y} {z}"));
                 // SAFETY: an open list with everything set; `list7` inherits `ID3D12GraphicsCommandList6`.
                 unsafe {
-                    list.list7.DispatchMesh(x, 1, 1);
+                    list.list7.DispatchMesh(x, y, z);
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::passrec::after(list, recorded);
