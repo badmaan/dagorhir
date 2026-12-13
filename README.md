@@ -2,11 +2,9 @@
   <img src="assets/foam-sword.svg" width="104" alt="Dagorhir foam sword">
 </p>
 
-# Dagorhir v0.3
+# Dagorhir
 
 A Windows build focused on smooth gameplay and high 0.1% lows.
-
-v0.3 fixes missing shadows in standalone builds and prepares more effects before gameplay, including on PCs with less than 64 GB of RAM.
 
 **No game files or assets included.** Use only with games you own. Not affiliated with any third party.
 
@@ -23,7 +21,7 @@ Ryzen 7 9800X3D + RTX 5090 · 60 FPS cap · One pass per test
 | Downtown explosions | Dagorhir v0.3 Zen5 | 31.52 | **21.23** |
 | Downtown explosions | VODKA v0.7.0 | 27.45 | **16.06** |
 
-The regular route is unchanged. The new explosion test drops 32 vehicles, including eight aircraft, while firing and spinning the camera. Both builds used the same replay.
+The explosion test drops 32 vehicles, including eight aircraft, while firing and spinning the camera. Both builds used the same replay.
 
 ## Which Build to Pick
 
@@ -43,7 +41,7 @@ Extract the ZIP and double-click **`larp.exe`**. If prompted, select your game�
 
 ## Upgrading
 
-Close Dagorhir, extract v0.3 into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
+Close Dagorhir, extract the new ZIP into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
 
 <details>
 <summary>Licenses and credits</summary>
