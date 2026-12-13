@@ -99,8 +99,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // loaded (each once, where the console's lanes load it up to 64 times over) and no
     // other dword of the heap, the same words to the same LDS dwords, the same final counts.
     // It keeps the console's rounds (an inner loop of 64, an outer one), so no loop runs
-    // more often than the console's, which matters where the translation cuts loops short
-    // (`lower::LOOP_LIMIT`). It has no cross-lane instruction, and it is itself valid console
+    // more often than the console's. It has no cross-lane instruction and is valid console
     // code with the same result. Registers: it writes v5..v12 and s2, s3, which the code after
     // 0x5dc sets before reading (the console's scan leaves v2, v5..v11, v14, v15 and
     // s2..s7, s14, s18..s25 behind as scratch too); it reads v0, v4, v24, v25 and the heap's

@@ -9318,7 +9318,7 @@ fn late_helper() {
             line.poke = false;
         }
         let _zone = larp_tracy::zone!("queues looked at after a landing");
-        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+        crate::queue::release_held(crate::queue::Releaser::Helper);
     }
 }
 
@@ -14635,7 +14635,7 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    pub(crate) fn execute_own(&self, list: &HostList) -> u64 {
         drain_submit_queue();
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {

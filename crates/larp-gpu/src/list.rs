@@ -3735,8 +3735,6 @@ mod state {
         }
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -3747,8 +3745,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+            super::IndirectStep::mesh(indirect).record(this);
             return;
         }
         if packed_steps() {
@@ -3792,6 +3789,18 @@ struct IndirectStep {
 }
 
 impl IndirectStep {
+    fn mesh(arguments: u64) -> Self {
+        Self { signature: 0, arguments, counter: None, arg: [crate::indirect::MESH_X, 0, 0, 0], stride: 16, max: 1 }
+    }
+
+    fn record(self, this: This) {
+        if packed_steps() {
+            record_packed(this, Step::Indirect(self));
+        } else {
+            record(this, move |_, list, state| self.run(list, state));
+        }
+    }
+
     fn run(self, list: &crate::host::HostList, state: &mut crate::draw::State) {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -3806,6 +3815,13 @@ impl IndirectStep {
             );
         }
     }
+}
+
+#[test]
+fn mesh_x_uses_one_console_record() {
+    let step = IndirectStep::mesh(0x1234_5678_9abc_def0);
+    assert_eq!(step.arguments, 0x1234_5678_9abc_def0);
+    assert_eq!((step.arg, step.stride, step.max, step.counter), ([107, 0, 0, 0], 16, 1, None));
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -3846,11 +3862,7 @@ extern "system" fn execute_indirect(
             stride,
             max,
         };
-        if packed_steps() {
-            record_packed(this, Step::Indirect(step));
-        } else {
-            record(this, move |_, list, state| step.run(list, state));
-        }
+        step.record(this);
         return;
     }
     #[cfg(feature = "diagnostics")]

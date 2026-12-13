@@ -1356,7 +1356,6 @@ pub(crate) fn log(frames: f64) {
     crate::dlssfg::report(frames);
     crate::slfg::line(frames);
     crate::rt::report(frames);
-    crate::loopreport::report();
     crate::query::report(frames);
     crate::texevents::report(frames);
     crate::formatviews::report(frames);

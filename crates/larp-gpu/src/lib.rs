@@ -129,8 +129,6 @@ pub use host::DSTORAGE_IN_FLIGHT;
 pub mod nvapi;
 mod indirect;
 pub mod list;
-#[cfg(feature = "diagnostics")]
-mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;

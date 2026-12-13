@@ -105,7 +105,6 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, no_vignette, no_vignette_summary, rules_for, rules_for_with_code};
 pub mod sites;
 mod container;
-mod counted;
 mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -134,7 +133,6 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{CONSTANTS_TILE_SHIFT, CONSTANTS_TILES, constants_tile_slot};
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use f16native::{
     F16Native, f16_native, f16_native_live, f16_native_setting, program_lines as f16_native_programs,
@@ -142,48 +140,6 @@ pub use f16native::{
 };
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
-
-/// The loop limit without an override: 2^20.
-pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
-
-/// The iteration count after which a translated loop is left, per lane and
-/// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
-///
-/// With the `diagnostics` feature, `LARP_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
-/// every lane of a full-screen pass still runs for seconds (2^20 times a
-/// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`larp-gpu`'s does).
-pub fn loop_limit() -> u32 {
-    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("LARP_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
-    })
-}
-
-/// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
-/// the back edge that stops it stores the program's hash and the loop
-/// header's console offset into the host's report buffer
-/// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
-/// each loop once (`larp-gpu`'s `loopreport`). So one run names every
-/// program whose loop ends at the limit and not by its own test: a
-/// translation that does not end (a value two host waves do not share), or
-/// a count read from data the host has not got. The store changes the
-/// translation, so the switch is part of the shader cache's key
-/// ([`crate::SWITCHES`]); a pixel program with it writes a view, which the
-/// card may run without early depth tests.
-pub fn loop_report() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
-    })
-}
 
 /// Whether a table's constants in the heap view are read through constant
 /// buffer views of it (`shader::CONSTANTS_TILES`, the constant cache).
@@ -231,21 +187,6 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
-}
-
-/// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0.
-fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
-        _ => lower::LOOP_LIMIT,
-    }
 }
 
 /// The digest D3D12 checks in a DXBC container's header (bytes 4..20): the
@@ -478,8 +419,6 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// Whether [`translate`] of `container` can differ between builds with and without the
 /// `diagnostics` feature: in a diagnostics build, for a program with a site with a candidate body
 /// in [`sites`]' table, which such a build counts ([`sites::counted`], for no other program).
-/// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
-/// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }

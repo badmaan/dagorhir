@@ -21,7 +21,7 @@
 //!   structure, and is counted). An update needs the structure it updates; without one it is
 //!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
 //!   names ([`title_scratch`]);
-//! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
+//! - **rehydrate**: reuse a completed immutable match, else build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
 //! - **copy**: a clone of the source's host structure, or a compaction of it (below).
@@ -98,7 +98,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -503,6 +503,9 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
+    if ranges().as_ref().is_some_and(|p| p.size - p.used < (p.size / 8).max(len)) {
+        IMMUTABLE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     let (taken, sparse) = {
         let mut p = ranges();
         let p = p.as_mut()?;
@@ -852,7 +855,9 @@ impl Refusal {
 // ---- the map ----
 
 /// The layer's record of a host structure, by its name in [`MAP`].
+#[derive(Clone)]
 struct Structure {
+    immutable: bool,
     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
     /// its [`Slab`]'s ([`lease`](Structure::lease)).
     resource: ID3D12Resource,
@@ -905,6 +910,7 @@ struct Structure {
 #[derive(Default)]
 struct BuildStatus {
     submitted: AtomicBool,
+    sent: AtomicU64,
     /// Nonzero once an in-place-capable TLAS build and its trailing barrier are encoded.
     recording: AtomicU64,
 }
@@ -941,7 +947,7 @@ impl Structure {
     }
 }
 
-// ---- Tier 1.3: RTAS / BLAS / TLAS build flags, TLAS refit hysteresis, refit-built guard, and BLAS pacer ----
+// ---- Tier 1.3: RTAS / BLAS / TLAS build flags, TLAS refit hysteresis, refit-built guard ----
 
 const BUILD_FLAG_ALLOW_UPDATE: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
@@ -987,21 +993,6 @@ fn refit_sources_built_enabled() -> bool {
         tracing::info!(
             enabled = on,
             "rt: refits require submitted build source (LARP_RT_REFIT_BUILT): {}",
-            if on { "ON (default)" } else { "OFF" }
-        );
-        on
-    })
-}
-
-/// Whether R-271 static `rehydrated()` BLAS burst pacing (`BlasStreamHitchPacer`) is enabled.
-/// Controlled by `LARP_RT_BLAS_PACE_OPT` (default ON, `0` for A/B).
-fn rt_blas_pace_opt_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let on = std::env::var("LARP_RT_BLAS_PACE_OPT").ok().is_none_or(|v| parse_env_bool(&v));
-        tracing::info!(
-            enabled = on,
-            "rt: static BLAS burst hitch pacer (LARP_RT_BLAS_PACE_OPT): {}",
             if on { "ON (default)" } else { "OFF" }
         );
         on
@@ -1060,215 +1051,7 @@ fn normalize_build_flags(top: bool, flags: u32, opt_enabled: bool) -> u32 {
     }
 }
 
-const BLAS_PACE_NORMAL_TRIS_PER_FRAME: u32 = 120_000;
-const BLAS_PACE_AGE_WEIGHT_PER_FRAME: f32 = 12.0;
-const BLAS_PACE_MAX_DEFERRED_QUEUE: usize = 8_192;
-const BLAS_PACE_LIVE_3D_ENTER_DRAWS: u64 = 200;
-const BLAS_PACE_LOADING_EXIT_DRAWS: u64 = 50;
-const BLAS_PACE_LOADING_HYSTERESIS_FRAMES: u32 = 3;
-
-struct BlasPacePhaseTracker {
-    initialized: bool,
-    last_frame: u64,
-    last_drawn: u64,
-    live_3d: bool,
-    low_draw_streak: u32,
-}
-
-impl BlasPacePhaseTracker {
-    const fn new() -> Self {
-        Self {
-            initialized: false,
-            last_frame: 0,
-            last_drawn: 0,
-            live_3d: false,
-            low_draw_streak: 0,
-        }
-    }
-
-    fn observe(&mut self, frame: u64, total_drawn: u64) -> bool {
-        if !self.initialized {
-            self.initialized = true;
-            self.last_frame = frame;
-            self.last_drawn = total_drawn;
-            self.live_3d = false;
-            self.low_draw_streak = 0;
-            return false;
-        }
-        if frame <= self.last_frame {
-            return self.live_3d;
-        }
-        let frame_delta = frame - self.last_frame;
-        let draws_delta = total_drawn.saturating_sub(self.last_drawn);
-        let draws_per_frame = draws_delta / frame_delta;
-        self.last_frame = frame;
-        self.last_drawn = total_drawn;
-        if self.live_3d {
-            if draws_per_frame < BLAS_PACE_LOADING_EXIT_DRAWS {
-                self.low_draw_streak = self.low_draw_streak.saturating_add(1);
-                if self.low_draw_streak >= BLAS_PACE_LOADING_HYSTERESIS_FRAMES {
-                    self.live_3d = false;
-                }
-            } else {
-                self.low_draw_streak = 0;
-            }
-        } else if draws_per_frame >= BLAS_PACE_LIVE_3D_ENTER_DRAWS {
-            self.live_3d = true;
-            self.low_draw_streak = 0;
-        }
-        self.live_3d
-    }
-}
-
-static BLAS_PACE_LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-static BLAS_PACE_LIVE_3D: AtomicBool = AtomicBool::new(false);
-static BLAS_PACE_PHASE: Mutex<BlasPacePhaseTracker> = Mutex::new(BlasPacePhaseTracker::new());
-
-fn observe_blas_pace_live_3d(frame: u64) -> bool {
-    if BLAS_PACE_LAST_FRAME.load(Ordering::Relaxed) == frame {
-        return BLAS_PACE_LIVE_3D.load(Ordering::Relaxed);
-    }
-    let total_drawn = crate::draw::drawn();
-    let live_3d = {
-        let mut tracker = BLAS_PACE_PHASE.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.observe(frame, total_drawn)
-    };
-    BLAS_PACE_LIVE_3D.store(live_3d, Ordering::Relaxed);
-    BLAS_PACE_LAST_FRAME.store(frame, Ordering::Relaxed);
-    live_3d
-}
-
-struct DeferredBlasEntry<T> {
-    dest: u64,
-    triangles: u32,
-    enqueued_frame: u64,
-    seq: u64,
-    payload: T,
-}
-
-struct BlasPacePlan<T> {
-    admitted: Vec<T>,
-}
-
-struct BlasStreamHitchPacer<T> {
-    queue: Vec<DeferredBlasEntry<T>>,
-    next_seq: u64,
-    budget_frame: u64,
-    budget_initialized: bool,
-    tris_used_this_frame: u32,
-    max_queue: usize,
-}
-
-impl<T> BlasStreamHitchPacer<T> {
-    const fn new(max_queue: usize) -> Self {
-        Self {
-            queue: Vec::new(),
-            next_seq: 0,
-            budget_frame: 0,
-            budget_initialized: false,
-            tris_used_this_frame: 0,
-            max_queue,
-        }
-    }
-
-    #[inline]
-    fn score_entry(triangles: u32, enqueued_frame: u64, current_frame: u64) -> f32 {
-        let importance = (triangles as f32 / 1_000.0).clamp(0.0, 150.0);
-        let age = current_frame.saturating_sub(enqueued_frame) as f32 * BLAS_PACE_AGE_WEIGHT_PER_FRAME;
-        importance + age
-    }
-
-    fn enqueue(&mut self, dest: u64, triangles: u32, frame: u64, payload: T) {
-        if let Some(existing) = self.queue.iter_mut().find(|e| e.dest == dest) {
-            existing.triangles = triangles;
-            existing.payload = payload;
-            return;
-        }
-        if self.max_queue > 0
-            && self.queue.len() >= self.max_queue
-            && let Some((worst_idx, _)) = self.queue.iter().enumerate().min_by(|(_, a), (_, b)| {
-                let sa = Self::score_entry(a.triangles, a.enqueued_frame, frame);
-                let sb = Self::score_entry(b.triangles, b.enqueued_frame, frame);
-                sa.total_cmp(&sb).then_with(|| b.seq.cmp(&a.seq))
-            })
-        {
-            self.queue.swap_remove(worst_idx);
-        }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.queue.push(DeferredBlasEntry {
-            dest,
-            triangles,
-            enqueued_frame: frame,
-            seq,
-            payload,
-        });
-    }
-
-    fn plan_frame(&mut self, frame: u64, live_3d: bool, pace_enabled: bool) -> BlasPacePlan<T> {
-        if !self.budget_initialized || frame != self.budget_frame {
-            self.budget_initialized = true;
-            self.budget_frame = frame;
-            self.tris_used_this_frame = 0;
-        }
-        if self.queue.is_empty() {
-            return BlasPacePlan { admitted: Vec::new() };
-        }
-        if !pace_enabled || !live_3d {
-            self.queue.sort_by_key(|e| e.seq);
-            let mut admitted = Vec::with_capacity(self.queue.len());
-            let mut admitted_tris: u32 = 0;
-            for entry in self.queue.drain(..) {
-                admitted_tris = admitted_tris.saturating_add(entry.triangles);
-                admitted.push(entry.payload);
-            }
-            self.tris_used_this_frame = self.tris_used_this_frame.saturating_add(admitted_tris);
-            return BlasPacePlan { admitted };
-        }
-        let cap = BLAS_PACE_NORMAL_TRIS_PER_FRAME;
-        self.queue.sort_by(|a, b| {
-            let sa = Self::score_entry(a.triangles, a.enqueued_frame, frame);
-            let sb = Self::score_entry(b.triangles, b.enqueued_frame, frame);
-            sb.total_cmp(&sa).then_with(|| a.seq.cmp(&b.seq))
-        });
-        let mut admitted = Vec::new();
-        let mut remaining = Vec::with_capacity(self.queue.len());
-        for entry in self.queue.drain(..) {
-            let fits = self.tris_used_this_frame.saturating_add(entry.triangles) <= cap;
-            let is_oversized = entry.triangles > cap;
-            let allow_solo_escape = is_oversized && self.tris_used_this_frame == 0;
-            if fits || allow_solo_escape {
-                self.tris_used_this_frame = self.tris_used_this_frame.saturating_add(entry.triangles);
-                if allow_solo_escape {
-                    self.tris_used_this_frame = self.tris_used_this_frame.max(cap);
-                }
-                admitted.push(entry.payload);
-            } else {
-                remaining.push(entry);
-            }
-        }
-        self.queue = remaining;
-        BlasPacePlan { admitted }
-    }
-
-    fn retain<F>(&mut self, mut keep: F)
-    where
-        F: FnMut(u64) -> bool,
-    {
-        self.queue.retain(|e| keep(e.dest));
-    }
-
-    #[inline]
-    fn pending_len(&self) -> usize {
-        self.queue.len()
-    }
-}
-
-/// defer `size_job()` (`GetRaytracingAccelerationStructurePrebuildInfo`)
-/// in `rt::rehydrated()` from upfront enqueue onto when `BLAS_PACER` actually
-/// admits each job, and eliminate redundant `Vec<D3D12_RAYTRACING_GEOMETRY_DESC>`
-/// heap clones in `size_job()` / `prebuild()` (`LARP_RT_DEFER_SIZE_JOB_OPT`,
-/// default ON / `=0` opt-out).
+/// Avoid redundant prebuild clones.
 #[inline(always)]
 fn rt_defer_size_job_opt_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1278,19 +1061,6 @@ fn rt_defer_size_job_opt_enabled() -> bool {
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
     })
 }
-
-struct DeferredRehydrateJob {
-    job: Job,
-    copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
-    sized: bool,
-}
-
-// SAFETY: D3D12 COM resources are free-threaded; rehydrate jobs have `block: None`.
-unsafe impl Send for DeferredRehydrateJob {}
-
-static BLAS_PACER: Mutex<BlasStreamHitchPacer<DeferredRehydrateJob>> =
-    Mutex::new(BlasStreamHitchPacer::new(BLAS_PACE_MAX_DEFERRED_QUEUE));
-static DEFERRED_REHYDRATE_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn job_triangle_count(job: &Job) -> u32 {
     if job.top {
@@ -1312,44 +1082,96 @@ fn job_triangle_count(job: &Job) -> u32 {
     total.min(u64::from(u32::MAX)) as u32
 }
 
-fn evict_released_rehydrates(from: u64, to: u64) {
-    if DEFERRED_REHYDRATE_LEN.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let mut pacer = BLAS_PACER.lock().unwrap_or_else(|e| e.into_inner());
-    pacer.retain(|dest| dest < from || dest >= to);
-    DEFERRED_REHYDRATE_LEN.store(pacer.pending_len(), Ordering::Relaxed);
+/// Only immutable piece data can outlive the title's original allocation.
+/// Packed indices reserve padding for the largest possible final corner.
+/// Where the live bytes end sooner, verify every referenced corner fits.
+fn packed_fits(data: &[u8], triangles: usize) -> bool {
+    let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+    if data.len() < 12 { return false }
+    let blocks = word(0) & 0x1ffff;
+    let first = 12 + 16 * blocks;
+    let count = word(4);
+    let indices = first + 4 * count;
+    if count < triangles || indices > data.len() { return false }
+    (0..triangles).all(|i| {
+        let t = word(first + 4 * i);
+        if t >> 21 >= blocks { return false }
+        let r = 12 + 16 * (t >> 21);
+        let base = ((word(r) << 2) & 0x10000) | (word(r + 4) & 0xffff);
+        let corner = (t & 127).max((t >> 7) & 127).max((t >> 14) & 127);
+        indices + 2 * (base + corner + 1) <= data.len()
+    })
 }
 
-fn drain_deferred_rehydrates(list: usize) {
-    if DEFERRED_REHYDRATE_LEN.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let frame = crate::frame::current();
-    let live_3d = observe_blas_pace_live_3d(frame);
-    let pace_enabled = rt_blas_pace_opt_enabled();
-    let plan = {
-        let mut pacer = BLAS_PACER.lock().unwrap_or_else(|e| e.into_inner());
-        let plan = pacer.plan_frame(frame, live_3d, pace_enabled);
-        DEFERRED_REHYDRATE_LEN.store(pacer.pending_len(), Ordering::Relaxed);
-        plan
-    };
-    if plan.admitted.is_empty() {
-        return;
-    }
-    let Some(ready) = ready() else { return };
-    let mut jobs = Vec::with_capacity(plan.admitted.len());
-    COPIES.with(|c| {
-        let mut slot = c.borrow_mut();
-        for mut item in plan.admitted {
-            if !item.sized {
-                size_job(ready, &mut item.job);
-            }
-            slot.extend(item.copies);
-            jobs.push(item.job);
+fn immutable_key(job: &Job, copies: &[(Arc<crate::shadow::Shadow>, u64, u64)]) -> Option<blake3::Hash> {
+    if job.top || job.flags & (BUILD_FLAG_ALLOW_UPDATE | BUILD_FLAG_ALLOW_COMPACTION) != 0
+        || job.decodes.len() != job.geometries.len() || copies.len() != job.geometries.len() * 2
+    { return None }
+    use crate::pieces::{Reader, readable_span, readable_unwritten};
+    let mut hash = blake3::Hasher::new();
+    hash.update(&job.flags.to_le_bytes()).update(&job.count.to_le_bytes());
+    let mut bytes = Vec::new();
+    for (i, g) in job.geometries.iter().enumerate() {
+        // SAFETY: geometry() accepts only triangles. Both buffers must exist.
+        let t = unsafe { g.Anonymous.Triangles };
+        let (_, _, triangles, flip) = job.decodes[i];
+        if t.IndexFormat != DXGI_FORMAT_R16_UINT { return None }
+        for n in [g.Flags.0 as u32, t.VertexFormat.0 as u32, t.VertexCount, t.IndexCount, u32::from(flip)] {
+            hash.update(&n.to_le_bytes());
         }
-    });
-    record(list, jobs, true);
+        hash.update(&t.VertexBuffer.StrideInBytes.to_le_bytes());
+        for j in 0..2 {
+            let (copy, at, len) = &copies[i * 2 + j];
+            if !copy.pieces_buffer() { return None }
+            let (src, span) = readable_span(*at, *len, Reader::Header);
+            let n = span.min(*len as usize);
+            if n == 0 || n > 16 << 20 || readable_unwritten(*at, *len, Reader::Header)? != src { return None }
+            bytes.resize(n, 0);
+            if !crate::host::read_title(src as *const u8, &mut bytes)
+                || (j == 0 && n < *len as usize)
+                || (j == 1 && !packed_fits(&bytes, triangles as usize))
+            { return None }
+            hash.update(&n.to_le_bytes()).update(&bytes);
+        }
+    }
+    hash.update(&job.positions.len().to_le_bytes());
+    for (i, _, n, stride) in &job.positions {
+        hash.update(&i.to_le_bytes()).update(&n.to_le_bytes()).update(&stride.to_le_bytes());
+    }
+    hash.update(&job.transforms.len().to_le_bytes());
+    for (i, _, matrix) in &job.transforms {
+        hash.update(&i.to_le_bytes());
+        for v in matrix { hash.update(&v.to_le_bytes()); }
+    }
+    Some(hash.finalize())
+}
+
+// Lease and positions are held together. Never use pending GPU work or
+// recycle either range in place once it can have another title name.
+static IMMUTABLE: Mutex<Vec<(blake3::Hash, Structure)>> = Mutex::new(Vec::new());
+
+fn cached(key: blake3::Hash) -> Option<Structure> {
+    let mut cache = IMMUTABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let i = cache.iter().position(|(k, _)| *k == key)?;
+    let sent = cache[i].1.built.sent.load(Ordering::Acquire);
+    if sent == 0 || sent > crate::host::submissions().1 { return None }
+    let entry = cache.remove(i);
+    let hit = entry.1.clone();
+    cache.push(entry);
+    Some(hit)
+}
+
+fn remember(key: blake3::Hash, s: &Structure) {
+    if s.lease.is_none() || s.range.is_none() { return }
+    let mut cache = IMMUTABLE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.iter().any(|(k, _)| *k == key) { return }
+    cache.push((key, s.clone()));
+    let bytes = |s: &Structure| s.range.as_ref().unwrap().len;
+    let mut used: u64 = cache.iter().map(|(_, s)| bytes(s)).sum();
+    while used > 216 << 20 {
+        let i = cache.iter().position(|(_, s)| s.range.as_ref().unwrap().triangles < 60_000).unwrap_or(0);
+        used -= bytes(&cache.remove(i).1);
+    }
 }
 
 fn scoped_rt_barrier(l: &HostList, g: crate::barriers::Global) {
@@ -1984,7 +1806,6 @@ pub(crate) fn released(at: usize, len: usize) {
         return;
     }
     let (from, to) = (at as u64, at as u64 + len as u64);
-    evict_released_rehydrates(from, to);
     let ended_here: Vec<(u64, Structure)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
@@ -2019,8 +1840,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    let ready = made();
-    let Some(ready) = ready else {
+    let Some(ready) = ready() else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -2053,6 +1873,30 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         };
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
+    }
+    // A lighting list can be recorded before the producer of its first
+    // TLAS. The title gives each such structure its own block. Bind that
+    // stable address and the very same array the ordered build will fill.
+    let block = title.and_then(|at| {
+        blocks().by_gpu.get(&at).filter(|b| !b.arena)
+            .map(|b| (at, b.resource.clone(), b.len))
+    });
+    if let Some((dest, resource, bytes)) = block
+        && let Some(array) = reserve_array(dest, bytes, 0)
+    {
+        list.keep(&resource);
+        let gpu = pool + array.at;
+        list.hold(Box::new(array));
+        // Take the producer's actual span, BLAS leases and positions when
+        // both recordings are complete, before this submission runs.
+        let holds = Arc::new(Mutex::new(None));
+        list.hold(Box::new(holds.clone()));
+        list.defer_host(move || {
+            let keep = map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top && s.gpu == dest).cloned();
+            *holds.lock().unwrap_or_else(|e| e.into_inner()) = keep;
+        });
+        count(hash, P_BOUND_HOST);
+        return Some((dest, gpu));
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
@@ -2673,10 +2517,9 @@ impl Drop for Remake {
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
+/// (an in-place rebuild changes what a top level holds). False if initialization fails.
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if ready().is_none() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -2862,6 +2705,7 @@ fn record_header(d: u64, record: Option<&[u64]>) -> Result<Header, Refusal> {
 
 /// One structure of a call, as the host builds it.
 struct Job {
+    key: Option<blake3::Hash>,
     dest: u64,
     top: bool,
     flags: u32,
@@ -2916,7 +2760,6 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    drain_deferred_rehydrates(list);
     let count = u64::from(count.min(4096));
     let build_opt = rt_build_opt_enabled();
     let refit_guard = refit_sources_built_enabled();
@@ -3096,62 +2939,25 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
     let _batch = larp_tracy::zone!("ray tracing: rehydrate inputs", "count={} mapped={over}", dests.len());
     let build_opt = rt_build_opt_enabled();
-    if !rt_blas_pace_opt_enabled() {
-        for (i, d, dest) in dests {
-            if let Some(mut job) = job(dest, record_header(d, records.as_ref().map(|rows| rows[i as usize].as_slice()))) {
-                job.flags = normalize_build_flags(job.top, job.flags & !BUILD_FLAG_PERFORM_UPDATE, build_opt);
-                size_job(ready, &mut job);
-                #[cfg(feature = "diagnostics")]
-                leaf_flags(&job, d, cpu as u64, i);
-                jobs.push(job);
-            }
-        }
-        record(list, jobs, true);
-        return;
-    }
-    let defer_size = rt_defer_size_job_opt_enabled();
-    let mut incoming: Vec<(u64, u32, DeferredRehydrateJob)> = Vec::with_capacity(dests.len());
     for (i, d, dest) in dests {
-        let copies_start = COPIES.with(|c| c.borrow().len());
-        if let Some(mut job) = job(dest, record_header(d, records.as_ref().map(|rows| rows[i as usize].as_slice()))) {
-            let job_copies = COPIES.with(|c| c.borrow_mut().split_off(copies_start));
-            job.flags = normalize_build_flags(job.top, job.flags & !BUILD_FLAG_PERFORM_UPDATE, build_opt);
-            if !defer_size {
-                size_job(ready, &mut job);
+        let start = COPIES.with_borrow(Vec::len);
+        let Some(mut job) = job(dest, record_header(d, records.as_ref().map(|rows| rows[i as usize].as_slice()))) else {
+            continue;
+        };
+        job.flags = normalize_build_flags(job.top, job.flags & !BUILD_FLAG_PERFORM_UPDATE, build_opt);
+        #[cfg(feature = "diagnostics")]
+        leaf_flags(&job, d, cpu as u64, i);
+        if job_triangle_count(&job) >= 12_000 {
+            job.key = COPIES.with_borrow(|copies| immutable_key(&job, &copies[start..]));
+            if let Some(hit) = job.key.and_then(cached) {
+                COPIES.with_borrow_mut(|copies| copies.truncate(start));
+                put(map().get_or_insert_with(BTreeMap::new), dest, hit);
+                continue;
             }
-            #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
-            let tris = job_triangle_count(&job);
-            incoming.push((dest, tris, DeferredRehydrateJob { job, copies: job_copies, sized: !defer_size }));
         }
+        size_job(ready, &mut job);
+        jobs.push(job);
     }
-    let frame = crate::frame::current();
-    let live_3d = observe_blas_pace_live_3d(frame);
-    if incoming.is_empty() && DEFERRED_REHYDRATE_LEN.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let plan = {
-        let mut pacer = BLAS_PACER.lock().unwrap_or_else(|e| e.into_inner());
-        for (dest, tris, item) in incoming {
-            pacer.enqueue(dest, tris, frame, item);
-        }
-        let plan = pacer.plan_frame(frame, live_3d, true);
-        DEFERRED_REHYDRATE_LEN.store(pacer.pending_len(), Ordering::Relaxed);
-        plan
-    };
-    if plan.admitted.is_empty() {
-        return;
-    }
-    COPIES.with(|c| {
-        let mut slot = c.borrow_mut();
-        for mut item in plan.admitted {
-            if !item.sized {
-                size_job(ready, &mut item.job);
-            }
-            slot.extend(item.copies);
-            jobs.push(item.job);
-        }
-    });
     record(list, jobs, true);
 }
 
@@ -3289,7 +3095,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // new one.
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
         let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
+            let own = m.get(&dest).filter(|s| !s.immutable && s.top == top && fits(s)).and_then(|s| s.range.clone());
             own.or_else(|| allocate(f.len, f.triangles, f.array))
         });
         if top && from_range.is_some() && range.is_none() {
@@ -3369,6 +3175,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 instance_count: from_instance_count,
                 build_flags: from_build_flags,
                 geometry_update,
+                immutable: false,
                 built: copy_built,
             },
         );
@@ -3405,6 +3212,7 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
         Err(r) => return refuse(r),
     };
     let mut job = Job {
+        key: None,
         dest,
         top,
         flags,
@@ -4662,7 +4470,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map_read()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .filter(|s| s.top == job.top)
+                .filter(|s| s.top == job.top && !s.immutable)
                 .map(|s| {
                     let source = (update && s.accepts_update(job)).then(|| (s.built.clone(), s.build_flags));
                     (s.resource.clone(), s.gpu, s.lease.clone(), source)
@@ -4838,9 +4646,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     instance_count: if job.top { job.count } else { 0 },
                     build_flags: flags & !BUILD_FLAG_PERFORM_UPDATE,
                     geometry_update: job.geometry_update,
+                    immutable: job.key.is_some(),
                     built,
                 },
             );
+            if let Some(key) = job.key { remember(key, &m[&job.dest]); }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -5027,6 +4837,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     l.defer_host(move || {
         for (status, _) in &build_status {
+            status.sent.store(crate::host::submissions().0, Ordering::Release);
             status.submitted.store(true, Ordering::Release);
         }
     });
@@ -5195,19 +5006,29 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
     }
     // (the title's arena entries take a lock of its own: with none of ours held)
     let given = range_at(job.dest).map_or(0, |r| r.1);
-    let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
-    let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
-    match &made {
-        Some(r) => {
-            if arrays().insert(job.dest, r.clone()).is_some() {
-                POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        None => {
-            map().as_mut().and_then(|m| gone(m, job.dest));
-        }
+    let made = reserve_array(job.dest, given, job.count);
+    if made.is_none() {
+        map().as_mut().and_then(|m| gone(m, job.dest));
     }
     made
+}
+
+fn reserve_array(dest: u64, given: u64, count: u32) -> Option<Arc<Range>> {
+    let most = top_asks().range(..=given).map(|(_, &n)| n).max().unwrap_or(0);
+    let len = u64::from(most.max(count)) * 4;
+    if len == 0 { return None }
+    if let Some(r) = arrays().get(&dest).filter(|r| r.len >= len) {
+        return Some(r.clone());
+    }
+    let range = allocate(len, 0, true)?;
+    let mut arrays = arrays();
+    if let Some(r) = arrays.get(&dest).filter(|r| r.len >= len) {
+        return Some(r.clone());
+    }
+    if arrays.insert(dest, range.clone()).is_some() {
+        POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
+    }
+    Some(range)
 }
 
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
@@ -6797,4 +6618,18 @@ mod live_parts_tests {
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
     }
+}
+
+
+#[test]
+fn packed_reuse_requires_every_index() {
+    let mut data = [0; 38];
+    data[0] = 1;
+    data[4] = 1;
+    data[28] = 2;
+    assert!(packed_fits(&data, 1));
+    assert!(!packed_fits(&data, 2));
+    assert!(!packed_fits(&data[..37], 1));
+    data[30] = 32;
+    assert!(!packed_fits(&data, 1));
 }

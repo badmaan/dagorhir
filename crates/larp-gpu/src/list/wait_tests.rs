@@ -136,7 +136,7 @@ fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, m
 }
 
 fn pump() {
-    release_held(false, Releaser::Queue);
+    release_held(Releaser::Queue);
 }
 
 fn check_runs_once(host: &Host, words: &GuestWords, case: &str) {
@@ -184,6 +184,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         "cross-queue wait before the producer",
     );
 
+    assert!(!crate::queue::ready_to_present(consumer.0));
     let write: extern "system" fn(This, u64, u32, u32, u32) =
         unsafe { transmute(producer_list.slot(69)) };
     write(producer_list.0, WORDS.address(), 0x1234_0001, 0, 0);
@@ -224,7 +225,19 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         "cross-queue wait: producer and consumer submitted, guest counter 0 with producer held"
     );
 
+    // The present copy can be submitted, but cannot pass the GPU dependency.
+    assert!(crate::queue::ready_to_present(consumer.0));
+    let copy = host.new_list().unwrap();
+    copy.close();
+    host.execute_own(&copy);
+    let present = queue_state(host, GRAPHICS);
+    assert!(present.signalled > graphics.signalled);
+    assert!(present.completed < graphics.signalled);
+    assert!(gate.is_closed());
     drop(gate);
+    crate::host::settle_for_fence();
+    assert!(queue_state(host, GRAPHICS).completed >= present.signalled);
+    assert!(queue_state(host, COMPUTE).completed >= graphics.waited_for_other);
     check_runs_once(host, &WORDS, "cross-queue wait after producer completion");
 }
 
@@ -269,8 +282,10 @@ fn wait32_mask_on_guest_queues() {
     WIDE.increment_after(&wide_list);
     let before = queue_state(host, GRAPHICS).signalled;
     submit(&consumer, &wide_list);
+    assert!(!crate::queue::ready_to_present(consumer.0));
     check_held(host, &WIDE, before, "64-bit EQUAL with differing high bits");
     WIDE.word.store(reference, Ordering::Release);
+    assert!(crate::queue::ready_to_present(consumer.0));
     check_runs_once(host, &WIDE, "64-bit EQUAL after exact CPU publication");
 
     check_gpu_producer(host, &consumer);

@@ -114,6 +114,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint stride_words = stride / 4u;
     uint src_at = (args_offset / 4u) + id.x * stride_words;
     uint dst_at = id.x * stride_words;
+    // DispatchMeshX supplies X alone. Reserved bits and the payload
+    // address are not host dimensions. Translated meshes take no payload.
+    if (kind == 107u) {
+        if (active) {
+            dst_args[dst_at] = src_args[src_at];
+            dst_args[dst_at + 1u] = 1u;
+            dst_args[dst_at + 2u] = 1u;
+        }
+        return;
+    }
     uint rkind = kind;
     uint cost = 0;
     uint asked = 0;
@@ -475,7 +485,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
 fn min_stride(kind: u32) -> Option<u32> {
     match kind {
-        0 => Some(16),
+        0 | MESH_X => Some(16),
         1 => Some(20),
         2 | 10 => Some(12),
         _ => None,
@@ -523,6 +533,23 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = alloc_indirect_slot(list, bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+}
+
+pub(crate) const MESH_X: u32 = 107;
+
+/// Convert GPU-written console records in order, preserving the count and stride.
+pub(crate) fn mesh_x(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (MESH_X, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = alloc_indirect_slot(list, bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.

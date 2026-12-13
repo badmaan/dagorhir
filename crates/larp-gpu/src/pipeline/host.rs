@@ -153,9 +153,6 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 impl GraphicsState {
     /// Whether this graphics pipeline is a depth-tested 3D geometry pass
     /// (`DepthEnable` is true and a valid depth-stencil format is bound).
-    /// Used by R-439 (`LARP_SELECTIVE_ASYNC_PSO=1`) to keep 2D/UI/post-process
-    /// passes strictly synchronous while allowing 3D geometry PSOs to compile
-    /// asynchronously.
     #[inline]
     pub(crate) fn is_depth_tested_geometry(&self) -> bool {
         self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN

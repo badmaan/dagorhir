@@ -11414,6 +11414,8 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        let mesh_x = kind == crate::indirect::MESH_X;
+        let kind = if mesh_x { MESH } else { kind };
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;
@@ -11570,10 +11572,17 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !mesh_x;
             let (clamped, at) = if parts.is_some() {
                 let Some((buffer, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                (Some(buffer), at)
+            } else if mesh_x {
+                let count = counter.as_ref().map(|(s, a)| (&s.buffer, s.offset(*a)));
+                let Some((buffer, at)) = crate::indirect::mesh_x(list, (&args.buffer, offset), count, stride, max) else {
+                    why("invalid mesh X arguments");
                     return false;
                 };
                 (Some(buffer), at)

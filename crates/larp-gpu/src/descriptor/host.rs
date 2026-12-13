@@ -658,8 +658,6 @@ impl HostHeap {
             !sampler && larp_shader::emit::table_cbv_uldc() && dynamic_base == larp_shader::emit::heap_view_slot();
         let fixed = if tiles {
             larp_shader::emit::constants_tile_slot() - dynamic_base + larp_shader::emit::CONSTANTS_TILES
-        } else if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() {
-            2
         } else {
             1
         };
@@ -694,8 +692,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
-            // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
+            // `HostHeap::heap_view`.)
             slots: DynamicSlots::new(dynamic, fixed),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
@@ -729,8 +726,6 @@ impl HostHeap {
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
-            #[cfg(feature = "diagnostics")]
-            crate::loopreport::show(&h, dynamic_base);
         }
         Some(h)
     }
