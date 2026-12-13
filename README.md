@@ -1,4 +1,4 @@
-# Dagorhir Zen 5 RTX-50 Series Experimental v0.2
+# Dagorhir Experimental v0.2.1
 
 An experimental Windows build focused on smooth 50+ FPS gameplay and high 0.1% lows.
 
@@ -39,7 +39,7 @@ Extract the ZIP and double-click **`larp.exe`**. If prompted, select your gameâ€
 
 ## Upgrading from v0.1
 
-Close Dagorhir, extract v0.2 into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
+Close Dagorhir, extract v0.2.1 into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
 
 <details>
 <summary>Licenses and credits</summary>
