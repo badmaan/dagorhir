@@ -1249,7 +1249,7 @@ fn packed_shape_set(shape: &Shape) -> usize {
 #[inline]
 fn packed_placed_shapes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PACKED_PLACED_SHAPES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_PACKED_PLACED_SHAPES").is_none_or(|v| v == "1"))
 }
 
 /// The number of `shape` ([`register_shape`]): from the thread's own list

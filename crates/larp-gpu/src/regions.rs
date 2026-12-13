@@ -159,6 +159,14 @@ static ANY_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// which every read of title memory calls): never set without the heap's
 /// hooks.
 static ANY_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// A bit per 1 MiB, wrapping every 64 GiB. Bits stay set on release.
+// A collision only falls through to the exact ownership check.
+static TAKEN_PAGES: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+fn taken_page(page: usize) -> (&'static AtomicU64, u64) {
+    (&TAKEN_PAGES[(page >> 6) & 1023], 1 << (page & 63))
+}
+
 /// Taken buffers now, and their bytes.
 static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
@@ -471,6 +479,12 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if at >> 20 == end.saturating_sub(1) >> 20 {
+        let (word, bit) = taken_page(at >> 20);
+        if word.load(Acquire) & bit == 0 {
+            return false;
+        }
+    }
     meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
 }
 
@@ -508,6 +522,12 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     if meeting(&owned, start, end).next().is_some() {
         return false;
+    }
+    for page in (start >> 20)..=((end - 1) >> 20) {
+        let (word, bit) = taken_page(page);
+        if word.load(Relaxed) & bit == 0 {
+            word.fetch_or(bit, Release);
+        }
     }
     owned.insert(start, (end, Owner::Taken));
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());

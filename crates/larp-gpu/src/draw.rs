@@ -1795,7 +1795,7 @@ fn direct_staged_reads() -> bool {
 
 fn table_read_existing_record_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var_os("LARP_TABLE_READ_EXISTING_RECORD").is_some_and(|v| v == "1"))
+    !cfg!(feature = "diagnostics") && *ON.get_or_init(|| std::env::var_os("LARP_TABLE_READ_EXISTING_RECORD").is_none_or(|v| v == "1"))
 }
 
 fn table_view_prefetch_enabled() -> bool {
@@ -4495,7 +4495,7 @@ impl Picks {
 
     fn new(heap: usize) -> Self {
         static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let direct = *DIRECT.get_or_init(|| std::env::var_os("LARP_HEAP_DIRECT_PICKS").is_some_and(|v| v == "1"));
+        let direct = *DIRECT.get_or_init(|| std::env::var_os("LARP_HEAP_DIRECT_PICKS").is_none_or(|v| v == "1"));
         Self { heap, direct: direct.then(Box::default), ..Self::default() }
     }
 
@@ -9199,7 +9199,7 @@ impl State {
             let nothing_to_read = existing.owed == 0 || (clean
                 && !cfg!(feature = "diagnostics")
                 && *SKIP_UNSELECTED_OWED.get_or_init(|| {
-                    std::env::var_os("LARP_TABLE_SKIP_UNSELECTED_OWED").is_some_and(|v| v == "1")
+                    std::env::var_os("LARP_TABLE_SKIP_UNSELECTED_OWED").is_none_or(|v| v == "1")
                 })
                 && !reads.has_owed(&existing.owing));
             if clean && nothing_to_read {

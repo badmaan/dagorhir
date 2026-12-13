@@ -178,7 +178,13 @@ impl Pending {
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let eager = precompile() && !RETENTION_LIMITED.load(Ordering::Relaxed);
+        // Both modes warm the catalog and wait on a miss. Compact also
+        // keeps likely effects ready without retaining every unused PSO.
+        let eager = !RETENTION_LIMITED.load(Ordering::Relaxed) && match warmup() {
+            Warmup::Full => true,
+            Warmup::Compact => compute || keep_drawn || keep_quad || startup_graphics(self),
+            Warmup::Off => false,
+        };
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || eager;
         let only_cached_compute = skip_startup_wait()
             && compute
@@ -439,20 +445,34 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
-/// Full precompile includes in-memory driver objects. Query installed RAM because
-/// firmware-reserved memory can leave a 64 GiB system reporting 61 GiB usable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Warmup { Off, Compact, Full }
+
+fn warmup_mode(setting: Option<&str>, automatic: bool, enough_ram: bool, headroom: u64) -> Warmup {
+    match setting.map(str::trim) {
+        Some("1") => Warmup::Full,
+        Some("0") => Warmup::Off,
+        Some("compact") => Warmup::Compact,
+        _ if !automatic => Warmup::Off,
+        _ if enough_ram && headroom >= 32 << 30 => Warmup::Full,
+        _ => Warmup::Compact,
+    }
+}
+
 pub(crate) fn precompile() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    warmup() != Warmup::Off
+}
+
+fn warmup() -> Warmup {
+    static MODE: OnceLock<Warmup> = OnceLock::new();
+    *MODE.get_or_init(|| {
         use windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
-        match std::env::var("LARP_PRECOMPILE_PIPELINES").as_deref().map(str::trim) {
-            Ok("1") => return true,
-            Ok("0") => return false,
-            _ => {}
-        }
-        if KEEP_GRAPHICS_PIPELINES.get() == Some(&false) || crate::host::on_wine() || preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
-            return false;
-        }
+        let automatic = KEEP_GRAPHICS_PIPELINES.get() != Some(&false)
+            && !crate::host::on_wine()
+            && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+            && !["LARP_SKIP_STARTUP_WAIT", "LARP_ACTIVE_STARTUP_WAIT"].iter()
+                .any(|key| std::env::var_os(key).is_some_and(|v| v == "1"));
+        // Firmware can leave a 64 GiB system reporting only 61 GiB usable.
         let mut kib = 0;
         // SAFETY: the system writes the installed memory size into our u64.
         let enough_ram = if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 {
@@ -460,7 +480,8 @@ pub(crate) fn precompile() -> bool {
         } else {
             total_ram_gib().is_some_and(|gib| gib >= 60)
         };
-        enough_ram && SystemCommit::sample().is_some_and(|c| c.headroom() >= 32 << 30)
+        warmup_mode(std::env::var("LARP_PRECOMPILE_PIPELINES").ok().as_deref(), automatic,
+            enough_ram, SystemCommit::sample().map_or(0, |c| c.headroom()))
     })
 }
 
@@ -596,8 +617,8 @@ pub fn configure_graphics_pipeline_residency(choice: Option<bool>) {
         let _ = KEEP_GRAPHICS_PIPELINES.set(keep);
     }
     let keep = keep_graphics_pipelines();
-    tracing::info!(unconditional = keep, precompile = precompile(), "pipelines: graphics pipeline residency");
-    if keep || precompile() {
+    tracing::info!(unconditional = keep, precompile = precompile(), mode = ?warmup(), "pipelines: graphics pipeline residency");
+    if keep || warmup() == Warmup::Full {
         if let Some(commit) = SystemCommit::sample() {
             commit.report(STARTUP_COMMIT_HEADROOM_BYTES, "startup");
         } else {
@@ -1519,6 +1540,13 @@ fn effect_quad_programs(stage: &str, first: &[u8], pixel: &[u8]) -> bool {
             program_name(first).map(bare),
             Some("VS_PedTransformSkin_VfxVBuffer_AlphaClip" | "VS_PedTransformPreSkin_VfxVBuffer_AlphaClip")
         ),
+        ("mesh", Some("PS_DeferredPedTexturedNC_Packed")) =>
+            program_name(first).map(bare) == Some("MSNC_VS_PedTransformSkinD_Packed"),
+        ("mesh", Some("PS_DeferredPedTexturedNC")) =>
+            program_name(first).map(bare) == Some("MSNC_VS_PedTransformSkinD"),
+        ("mesh", Some("PS_DeferredTextured")) => {
+            matches!(program_name(first).map(bare), Some("MSNC_VS_TransformSkinD" | "MS_VS_TransformD"))
+        }
         ("mesh", Some("PS_PropFoliageDeferredLod_AlphaClip_Fire")) => {
             program_name(first).map(bare) == Some("MS_VS_PropFoliageDeferredLodFire")
         }
@@ -1530,10 +1558,27 @@ fn effect_quad_programs(stage: &str, first: &[u8], pixel: &[u8]) -> bool {
     }
 }
 
-// A skinned mesh can enter the deferred pass as debris settles. Its
-// program names are shared by hundreds of unrelated material variants.
+// Debris and pedestrian alpha passes share names with unrelated materials.
 fn debris_quad(stage: &str, first: &str, pixel: &str) -> bool {
-    (stage, first, pixel) == ("mesh", "6b21ace6e559fae0", "c25e7a8a60f37d2c")
+    stage == "mesh" && matches!((first, pixel),
+        ("6b21ace6e559fae0", "c25e7a8a60f37d2c")
+        | ("a26422c01dcf5612", "5436c45060d74ebe" | "6a3a8d3fe52b4eab")
+        | ("244ca58c13650317", "97175c2c1a214a2f" | "73644c6a0b7b5b35")
+        | ("41b1fbed3ee9b8ff", "c51614f3ef3daea4")
+    )
+}
+
+fn startup_graphics(p: &Pending) -> bool {
+    static BASES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    BASES.get_or_init(super::created::quads).contains(&p.key)
+        || matches!(p.shaders.as_slice(), [first, pixel] if pixel.stage == "pixel" && (
+            debris_quad(first.stage, &first.hash, &pixel.hash)
+            || effect_quad_programs(first.stage, &first.container, &pixel.container)
+            || matches!(crate::cullfirst::program_name(&first.container).map(crate::cullfirst::bare),
+                Some("MSNC_VS_PedTransformSkinD" | "MSNC_VS_PedTransformSkinD_Packed"))
+            || matches!(crate::cullfirst::program_name(&pixel.container).map(crate::cullfirst::bare),
+                Some("PS_Textured_Eight" | "PS_PedTextured_Eight_Decals"))
+        ))
 }
 
 fn prewarm_effect_quads() -> bool {
@@ -1643,14 +1688,31 @@ fn listed() {
                 queued += 1;
                 cached_compute += u64::from(p.computes() && priority == Some(QUEUED));
             }
+            // Translucent impacts can switch to two source colors and
+            // a partial sample mask on the same draw. Match the original
+            // one-target state exactly, including the target format.
+            if precompile()
+                && let [mesh, pixel] = p.shaders.as_slice()
+                && mesh.stage == "mesh" && pixel.stage == "pixel"
+                && crate::cullfirst::program_name(&pixel.container).map(crate::cullfirst::bare) == Some("PS_Textured_Eight")
+                && matches!(crate::cullfirst::program_name(&mesh.container).map(crate::cullfirst::bare),
+                    Some("MSNC_VS_TransformSkin" | "MS_VS_Transform"))
+                && key_of(std::iter::empty(), p.graphics.as_deref()) == "fe9491d6162b80d8abafaa09702551d3"
+                && let Some(mut target) = listed.graphics()
+            {
+                target.dual_source_blend();
+                let dual = shared(Pending::new(p.shaders.clone(), Some(target)));
+                queue(&dual);
+                queue_effect_quad(&dual);
+            }
             // The single-target pass can first appear during a collision.
-            // Predict from real draws and both skinned pedestrian variants,
+            // Predict from effects, prior draws and both skinned pedestrian variants,
             // including packed meshes the title requests before drawing.
             // shared() and queue() coalesce predictions with catalog entries.
             if precompile()
                 && let [mesh, pixel] = p.shaders.as_slice()
                 && mesh.stage == "mesh" && pixel.stage == "pixel"
-                && (drawn_before(p.key()) || matches!(
+                && (effect || with_variant.contains(p.key()) || drawn_before(p.key()) || matches!(
                     crate::cullfirst::program_name(&mesh.container).map(crate::cullfirst::bare),
                     Some("MSNC_VS_PedTransformSkinD" | "MSNC_VS_PedTransformSkinD_Packed")
                 ))
@@ -1659,6 +1721,12 @@ fn listed() {
             {
                 let variant = shared(Pending::new(p.shaders.clone(), Some(target)));
                 queue(&variant);
+                // A single-target draw can also request a partial sample mask.
+                // Queue the combination before its base appears in the catalog.
+                if effect || with_variant.contains(p.key()) {
+                    queue_effect_quad(&variant);
+                    variants += 1;
+                }
                 single_target_candidates += 1;
             }
             if want_variant || (!active_only && p.graphics.is_some() && with_variant.contains(p.key())) {
@@ -1715,7 +1783,8 @@ fn startup_memory_worker_limit(available: Option<u64>, prior: usize) -> usize {
 
 fn sample_startup_worker_limit(holding: bool) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("LARP_PSO_STARTUP_MEMORY_LIMIT").is_some_and(|value| value == "1")) {
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PSO_STARTUP_MEMORY_LIMIT")
+        .map_or_else(|| warmup() == Warmup::Compact, |value| value == "1")) {
         return;
     }
     let prior = STARTUP_WORKER_LIMIT.load(Ordering::Relaxed);
@@ -2233,19 +2302,20 @@ pub fn wait_until_all_made() {
             hook();
         }
         if precompile() {
-            let (mut ready, mut failed, mut missing) = (0u64, 0u64, 0u64);
+            let (mut ready, mut failed, mut missing, mut deferred) = (0u64, 0u64, 0u64, 0u64);
             {
                 let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
                 for p in shared.iter().flat_map(|m| m.values()) {
                     match p.made.get() {
                         Some(Some(_)) => ready += 1,
                         Some(None) => failed += 1,
+                        None if p.warmed.load(Ordering::Relaxed) => deferred += 1,
                         None => missing += 1,
                     }
                 }
             }
             tracing::info!(ready, failed, missing, limited = RETENTION_LIMITED.load(Ordering::Relaxed),
-                loaded = super::blobs::LOADED.load(Ordering::Relaxed),
+                deferred, loaded = super::blobs::LOADED.load(Ordering::Relaxed),
                 compiled = super::blobs::MADE.load(Ordering::Relaxed),
                 "resident pipeline inventory before gameplay");
             AFTER_BARRIER.store(true, Ordering::Release);
@@ -3055,6 +3125,9 @@ mod tests {
         assert!(!effect_quad_programs("vertex", vs, clip));
         assert!(effect_quad_programs("mesh", ms, fire));
         assert!(effect_quad_programs("mesh", b"MSNC_VS_PropFoliageSkinDeferredFire_Wrapped", fire));
+        let ped = b"PS_DeferredPedTexturedNC_Packed_Wrapped";
+        assert!(effect_quad_programs("mesh", b"MSNC_VS_PedTransformSkinD_Packed_Wrapped", ped));
+        assert!(!effect_quad_programs("mesh", b"MSNC_VS_PedTransformSkinD_Wrapped", ped));
         assert!(!effect_quad_programs("mesh", vs, ps));
         assert!(!effect_quad_programs("vertex", vs, fire));
         assert!(effect_quad_programs("vertex", b"VS_Transform_VfxVBuffer_Wrapped", ps));
@@ -3310,16 +3383,20 @@ mod tests {
     }
 
     #[test]
-    fn selective_async_pso_only_skips_non_lasting_depth_tested_geometry() {
-        assert!(!parse_selective_async_pso(None));
-        assert!(!parse_selective_async_pso(Some("0")));
-        assert!(!parse_selective_async_pso(Some("off")));
-        assert!(parse_selective_async_pso(Some("1")));
-        assert!(parse_selective_async_pso(Some("true")));
+    fn startup_policy() {
+        use Warmup::*;
+        assert_eq!(warmup_mode(None, true, false, 64 << 30), Compact);
+        assert_eq!(warmup_mode(None, true, true, (32 << 30) - 1), Compact);
+        assert_eq!(warmup_mode(None, true, true, 32 << 30), Full);
+        assert_eq!(warmup_mode(None, false, true, 64 << 30), Off);
+        assert_eq!(warmup_mode(Some("1 "), false, false, 0), Full);
+        assert_eq!(warmup_mode(Some("0"), true, true, 64 << 30), Off);
+        assert_eq!(warmup_mode(Some("compact"), true, true, 64 << 30), Compact);
+    }
 
-        // Default OFF never skips.
+    #[test]
+    fn selective_async_pso_only_skips_non_lasting_depth_tested_geometry() {
         assert!(!should_async_skip_geometry(false, false, true));
-        // Opt-in ON skips only non-lasting depth-tested 3D geometry.
         assert!(should_async_skip_geometry(true, false, true));
         assert!(!should_async_skip_geometry(true, false, false));
         assert!(!should_async_skip_geometry(true, true, true));

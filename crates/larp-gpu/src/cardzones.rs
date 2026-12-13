@@ -246,7 +246,7 @@ pub(crate) fn recording_reset() -> Option<(Option<&'static str>, usize, Recorder
     // than it can replay alongside lighting. Only its first reset spans
     // this long list. The private worker takes over close as well.
     static DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if id == 65 && *DEPTH.get_or_init(|| std::env::var_os("LARP_DEPTH_RECORDER").is_some_and(|v| v == "1")) {
+    if id == 65 && *DEPTH.get_or_init(|| std::env::var_os("LARP_DEPTH_RECORDER").is_none_or(|v| v == "1")) {
         return Some((SCOPE.get(), 64, Recorder::Depth));
     }
     static PRIVATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

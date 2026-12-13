@@ -6,9 +6,8 @@
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
 //! build tree: the executable is `target\<target>\<profile>\larp.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
-//! `larp run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
-//! the programs the layer runs are those with their replacements.
+//! A standalone executable carries the same files for use when the folder
+//! is missing or empty. An unreadable explicit path is still an error.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
@@ -240,10 +239,8 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(pick_heap_variant)
 }
 
-/// Reads the folder, once. Called at the start of `larp run` and
-/// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
-pub fn open() -> Result<(), String> {
+/// Load one coherent set before the first translation, even when only the executable was copied.
+pub fn open(bundled: &[(&str, &[u8])]) -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
             if switched_off() {
@@ -252,7 +249,7 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| read(&dir).map(compact))
+            read(bundled).map(compact)
         })
         .as_ref()
         .map(|_| ())
@@ -331,37 +328,58 @@ pub(super) fn missing_wide_variants() -> usize {
 /// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
-fn folder() -> Result<PathBuf, String> {
+fn folder() -> Result<Option<PathBuf>, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+        return Ok(Some(PathBuf::from(dir)));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })
+    Ok([Some(at), at.parent().and_then(Path::parent)]
+        .into_iter().flatten().map(|d| d.join("shader-replace")).find(|d| d.is_dir()))
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+type Embedded<'a> = HashMap<PathBuf, &'a [u8]>;
+
+fn contents(embedded: &Embedded<'_>, path: &Path) -> Result<Vec<u8>, String> {
+    if embedded.is_empty() {
+        std::fs::read(path).map_err(|e| format!("unreadable: {e}"))
+    } else {
+        embedded.get(path).map(|bytes| bytes.to_vec()).ok_or_else(|| "missing embedded file".to_owned())
+    }
+}
+
+fn read(bundled: &[(&str, &[u8])]) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let mut embedded = Embedded::new();
+    let folder = folder()?;
+    let mut paths = Vec::new();
+    if let Some(dir) = &folder {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    let dir = if paths.iter().any(|p| p.extension().is_some_and(|e| e == "dxil")) {
+        folder.as_deref().unwrap()
+    } else {
+        let root = Path::new("embedded");
+        embedded.extend(bundled.iter().map(|&(name, bytes)| (root.join(name), bytes)));
+        paths = embedded.keys().filter(|p| p.parent() == Some(root)).cloned().collect();
+        root
+    };
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     for path in paths {
-        match load(&path) {
+        match load(&embedded, &path) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -384,7 +402,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                     key.0, key.1
                 ));
             }
-            let views = views(&path);
+            let views = views(&embedded, &path);
             match views {
                 Ok((views, heap)) => {
                     let file = files.get_mut(&key).expect("checked above");
@@ -413,7 +431,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 if !files.contains_key(&key) {
                     return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
                 }
-                let interface = read_interface(&path)?;
+                let interface = read_interface(&embedded, &path)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
                 Ok(())
             });
@@ -422,7 +440,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(&embedded, dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -435,11 +453,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
-    if !path.is_file() {
+fn load_variant(embedded: &Embedded<'_>, path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    if !(if embedded.is_empty() { path.is_file() } else { embedded.contains_key(path) }) {
         return None;
     }
-    match load(path) {
+    match load(embedded, path) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -469,7 +487,12 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+fn attach_variants(
+    embedded: &Embedded<'_>, dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64,
+) {
+    let load_variant = |path: &Path, file: &File, label: &str, refused: &mut u64| {
+        load_variant(embedded, path, file, label, refused)
+    };
     let grouped = std::env::var_os("LARP_LIGHTING_GROUP_RAW_LOADS").is_some_and(|value| value == "1");
     let volumetric = std::env::var_os("LARP_VOLUMETRIC_GROUP_RAW_LOADS").is_some_and(|value| value == "1");
     let grouped_dir = dir.join("lighting-raw-loads");
@@ -570,8 +593,8 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// descriptor is 32 bytes), optionally followed by the word `positions`
 /// ([`View`]); and a line `heap` for a replacement that also picks
 /// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn views(embedded: &Embedded<'_>, path: &Path) -> Result<(Vec<View>, bool), String> {
+    let text = String::from_utf8(contents(embedded, path)?).map_err(|e| format!("unreadable: {e}"))?;
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     for (n, line) in text.lines().enumerate() {
@@ -617,8 +640,8 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
 }
 
 /// What an `.interface` file declares ([`Interface`]).
-fn read_interface(path: &Path) -> Result<Interface, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn read_interface(embedded: &Embedded<'_>, path: &Path) -> Result<Interface, String> {
+    let text = String::from_utf8(contents(embedded, path)?).map_err(|e| format!("unreadable: {e}"))?;
     let mut f = Interface::default();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -664,14 +687,14 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(embedded: &Embedded<'_>, path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut bytes = contents(embedded, path)?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));

@@ -4282,7 +4282,8 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 }
 
 pub(crate) fn object_written_queued(object: &Arc<crate::bufobj::Object>) -> (crate::bufobj::Closed, u64) {
-    let zone = (submit_watch_mode() != 0).then(|| larp_tracy::zone!("submit objects: publish"));
+    let zone = (matches!(submit_watch_mode(), 1 | 2) || watch_records(object.len as u64))
+        .then(|| larp_tracy::zone!("submit objects: publish"));
     let result = publish_object(object, true);
     if let Some(zone) = zone {
         zone.text(format_args!("full={} queued={} open={}", object.len, result.1, u8::from(object.lock_open())));
@@ -4550,7 +4551,7 @@ fn owned_upload_for(shadow: &Arc<Shadow>, why: Upload, submit: bool) -> u64 {
     // never alternate this baseline with a CPU mirror.
     let watched = matches!(why, Upload::Written) && shadow.uploaded.is_some()
         && ((1 << 20)..=UPLOAD_MIRROR_MAX).contains(&shadow.len)
-        && (watch_uploads() || submit_watch_mode() == 1);
+        && (watch_uploads() || submit_watch_mode() == 1 || watch_records(shadow.len));
     let sparse = matches!(why, Upload::Written) && shadow.uploaded.is_some()
         && ((128 << 10)..=UPLOAD_MIRROR_MAX).contains(&shadow.len) && sparse_uploads();
     let partial = sparse || matches!(why, Upload::Written) && shadow.uploaded.is_some()
@@ -4791,8 +4792,16 @@ fn submit_watch_mode() -> u8 {
     *MODE.get_or_init(|| match std::env::var("LARP_BUF_OBJECT_SUBMIT").as_deref() {
         Ok("1") if !cfg!(feature = "diagnostics") => 1,
         Ok("trace") => 2,
+        Ok("records") | Err(std::env::VarError::NotPresent) if !cfg!(feature = "diagnostics") => 3,
         _ => 0,
     })
+}
+
+// The two large record buffers are often first seen after lock_closing.
+// Size selects candidates only. Use the whole object and journal for
+// every close and submission, including writes outside the active prefix.
+fn watch_records(len: u64) -> bool {
+    matches!(len, 1_900_544 | 1_081_344) && submit_watch_mode() == 3
 }
 
 fn watch_uploads() -> bool {
@@ -4826,8 +4835,9 @@ fn watched_object(
     // while a failed cut makes storage outside the sends lock.
     let old = previous.map(|w| (w.generation, std::mem::take(&mut w.asked)));
     let mut runs = ObjectRuns::default();
-    let closed = watch_closed_objects();
-    let targeted = submit_watch_mode() == 1;
+    let records = watch_records(shadow.len);
+    let closed = records || watch_closed_objects();
+    let targeted = records || submit_watch_mode() == 1;
     let stamp = (|| {
         if !object.in_class() {
             return Err("class");
@@ -4904,7 +4914,9 @@ fn watched_object(
         w.generation = generation;
         w.asked = asked;
     } else {
-        if sends.watched.len() == (if closed || targeted { 32 } else { 8 }) {
+        // A single bound across all sizes if the broader watch is also on.
+        let limit = if watch_closed_objects() || matches!(submit_watch_mode(), 1 | 3) { 32 } else { 8 };
+        if sends.watched.len() == limit {
             let oldest = sends.watched.iter().enumerate().min_by_key(|(_, w)| w.asked).unwrap().0;
             sends.watched.swap_remove(oldest);
         }
@@ -5117,7 +5129,7 @@ fn no_upload(shadow: &Shadow) {
 fn copy_owned_upload(src: *const u8, into: &mut [u8]) -> bool {
     static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if into.len() >= 4096
-        && *STREAM.get_or_init(|| std::env::var_os("LARP_OWNED_WC_UPLOAD").is_some_and(|v| v == "1"))
+        && *STREAM.get_or_init(|| std::env::var_os("LARP_OWNED_WC_UPLOAD").is_none_or(|v| v == "1"))
     {
         #[cfg(feature = "diagnostics")]
         crate::regions::read_any(src as usize, into.len());

@@ -59,7 +59,7 @@ struct Reserve {
 fn reserve() -> Option<&'static Reserve> {
     static RESERVE: OnceLock<Option<Reserve>> = OnceLock::new();
     RESERVE.get_or_init(|| {
-        if !std::env::var_os("LARP_LIST_PREOPEN").is_some_and(|v| v == "1") {
+        if !std::env::var_os("LARP_LIST_PREOPEN").is_none_or(|v| v == "1") {
             return None;
         }
         let handle = std::thread::Builder::new().name("larp-list-reset".into()).spawn(|| {

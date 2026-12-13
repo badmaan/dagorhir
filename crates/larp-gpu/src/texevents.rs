@@ -862,7 +862,7 @@ pub(crate) fn fresh_mip_copy_queue() -> bool {
 
 pub(crate) fn split_mip_copy_queue() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MIP_SPLIT_COPY_QUEUE").is_some_and(|value| value == "1"))
+    *ON.get_or_init(|| std::env::var_os("LARP_MIP_SPLIT_COPY_QUEUE").is_none_or(|value| value == "1"))
 }
 
 impl Drop for Hosted {

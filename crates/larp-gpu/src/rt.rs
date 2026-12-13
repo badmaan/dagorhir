@@ -2834,7 +2834,7 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 fn input_records<const WORDS: usize>(descs: *const u8, count: u64) -> Option<Vec<[u64; WORDS]>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if cfg!(feature = "diagnostics") || descs.is_null() || !(2..=4096).contains(&count)
-        || !*ON.get_or_init(|| std::env::var_os("LARP_RT_INPUT_RECORDS").is_some_and(|v| v == "1"))
+        || !*ON.get_or_init(|| std::env::var_os("LARP_RT_INPUT_RECORDS").is_none_or(|v| v == "1"))
     {
         return None;
     }
@@ -3801,7 +3801,7 @@ fn query_prebuild(
 ) {
     static CACHE: OnceLock<bool> = OnceLock::new();
     static TRACE: OnceLock<bool> = OnceLock::new();
-    let cache = *CACHE.get_or_init(|| std::env::var("LARP_RT_PREBUILD_CACHE").ok().is_some_and(|v| parse_env_bool(&v)));
+    let cache = *CACHE.get_or_init(|| std::env::var("LARP_RT_PREBUILD_CACHE").ok().is_none_or(|v| parse_env_bool(&v)));
     let trace = *TRACE.get_or_init(|| std::env::var("LARP_RT_PREBUILD_TRACE").ok().is_some_and(|v| parse_env_bool(&v)));
     let _zone = if trace { larp_tracy::zone!("ray tracing: get prebuild sizes") } else { larp_tracy::Zone::off() };
     // D3D12 sizing may inspect whether each GPU address is null. The numeric address

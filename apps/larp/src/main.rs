@@ -31,6 +31,8 @@ mod translate;
 mod weather;
 mod ziplogs;
 
+static SHADERS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
+
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -254,6 +256,14 @@ fn main() -> Result<()> {
         std::env::set_var("LARP_F16_NATIVE", "1");
         std::env::set_var("LARP_INTERP_HIGH_HALF", "1");
         std::env::set_var("LARP_MESH_EXACT", "1");
+        // Program-specific lowerings participate in each shader's cache key.
+        for key in ["LARP_SHADER_MESH_SAMPLE_ONCE", "LARP_SHADER_MATRIX_ROWS", "LARP_SHADER_TABLE_BOUNDS",
+                    "LARP_SHADER_MESH_RECORDS_WIDE", "LARP_SHADER_MESH_NORM", "LARP_SHADER_MATERIAL_GROUPS",
+                    "LARP_SHADER_PIXEL_MASKS", "LARP_SHADER_LEAF_ZERO"] {
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, "1");
+            }
+        }
     }
     // Configure mimalloc purge/commit options before logging or worker threads
     // spawn so `mi_option_set` runs strictly single-threaded.

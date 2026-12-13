@@ -244,6 +244,18 @@ impl GraphicsState {
         true
     }
 
+    pub(super) fn dual_source_blend(&mut self) {
+        self.blend.IndependentBlendEnable = true.into();
+        let [first, rest @ ..] = &mut self.blend.RenderTarget;
+        first.SrcBlend = D3D12_BLEND_ONE;
+        first.SrcBlendAlpha = D3D12_BLEND_ONE;
+        first.DestBlend = D3D12_BLEND_SRC1_COLOR;
+        first.DestBlendAlpha = D3D12_BLEND_SRC1_ALPHA;
+        for target in rest {
+            target.RenderTargetWriteMask = 0;
+        }
+    }
+
     /// The title also creates single-target versions of its deferred mesh passes.
     /// Only modify a separately reconstructed recipe. The original stays intact.
     pub(super) fn single_target_mesh(&mut self) -> bool {

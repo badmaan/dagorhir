@@ -510,7 +510,7 @@ struct Pending {
 
 fn split_send() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LARP_PIECES_SPLIT_SEND").is_some_and(|value| value == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_PIECES_SPLIT_SEND").is_none_or(|value| value == "1"))
 }
 
 fn send_queue() -> std::sync::MutexGuard<'static, Pending> {

@@ -1,8 +1,8 @@
-# Dagorhir Experimental v0.2.1
+# Dagorhir v0.3
 
-An experimental Windows build focused on smooth 50+ FPS gameplay and high 0.1% lows.
+A Windows build focused on smooth gameplay and high 0.1% lows.
 
-v0.2 improves downtown gameplay, reduces flickering on NVIDIA GPUs and simplifies launch.
+v0.3 fixes missing shadows in standalone builds and prepares more effects before gameplay, including on PCs with less than 64 GB of RAM.
 
 **No game files or assets included.** Use only with games you own. Not affiliated with any third party.
 
@@ -14,12 +14,12 @@ Ryzen 7 9800X3D + RTX 5090 · 60 FPS cap · One pass per test
 
 | Test | Build | Average FPS | 0.1% low |
 | --- | --- | ---: | ---: |
-| Regular downtown | Dagorhir v0.2 Zen5 | 52.00 | **30.91** |
+| Regular downtown | Dagorhir v0.3 Zen5 | 49.52 | **30.46** |
 | Regular downtown | VODKA v0.7.0 | 51.24 | **17.51** |
-| Downtown explosions | Dagorhir v0.2 Zen5 | 30.56 | **19.71** |
-| Downtown explosions | VODKA v0.7.0 | 34.46 | **1.02** |
+| Downtown explosions | Dagorhir v0.3 Zen5 | 31.52 | **21.23** |
+| Downtown explosions | VODKA v0.7.0 | 27.45 | **16.06** |
 
-We dropped 32 vehicles, including eight aircraft, into downtown. VODKA’s first run after upgrading included a 1.89-second pause with optional shader waits on.
+The regular route is unchanged. The new explosion test drops 32 vehicles, including eight aircraft, while firing and spinning the camera. Both builds used the same replay.
 
 ## Which Build to Pick
 
@@ -37,9 +37,9 @@ We dropped 32 vehicles, including eight aircraft, into downtown. VODKA’s first
 
 Extract the ZIP and double-click **`larp.exe`**. If prompted, select your game’s **`.exe`** once. Dagorhir remembers it. Press **F10** for settings.
 
-## Upgrading from v0.1
+## Upgrading
 
-Close Dagorhir, extract v0.2.1 into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
+Close Dagorhir, extract v0.3 into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.
 
 <details>
 <summary>Licenses and credits</summary>

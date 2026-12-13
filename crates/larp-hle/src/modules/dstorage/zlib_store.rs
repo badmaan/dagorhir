@@ -247,24 +247,19 @@ struct Store {
     data: PathBuf,
     cap: u64,
     index: RwLock<IndexMap>,
-    /// Published once before READY when the cache was explicitly opened read-only.
-    readonly_index: OnceLock<IndexMap>,
+    /// Existing records never move. Only new entries need the lock.
+    loaded_index: OnceLock<IndexMap>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
 
 impl Store {
     #[inline]
-    fn with_index<T>(&self, read: impl FnOnce(&IndexMap) -> T) -> T {
-        if let Some(index) = self.readonly_index.get() {
-            return read(index);
-        }
-        read(&self.index.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    #[inline]
     fn lookup(&self, key: &Key) -> Option<Loc> {
-        self.with_index(|index| index.get(key).copied())
+        if let Some(loc) = self.loaded_index.get().and_then(|map| map.get(key)) {
+            return Some(*loc);
+        }
+        self.index.read().unwrap_or_else(|e| e.into_inner()).get(key).copied()
     }
 }
 
@@ -571,7 +566,7 @@ pub(crate) fn open(bcpack_dir: &Path) {
     let mut cap = cap_bytes();
     if mode.is_none() {
         // Reserve space for saves, other caches and the system drive.
-        let free = crate::modules::storage::disk_free(bcpack_dir);
+        let free = crate::modules::storage::disk_free(if dir.is_dir() { &dir } else { bcpack_dir });
         let used = dir.join("data.bin").metadata().map_or(0, |m| m.len());
         let room = if free == u64::MAX { 0 } else { free.saturating_sub(16 << 30) };
         cap = cap.min(used.saturating_add(room));
@@ -584,7 +579,7 @@ pub(crate) fn open(bcpack_dir: &Path) {
         data: dir.join("data.bin"),
         cap,
         index: RwLock::new(IndexMap::default()),
-        readonly_index: OnceLock::new(),
+        loaded_index: OnceLock::new(),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
     });
@@ -659,8 +654,8 @@ fn writer_thread(dir: PathBuf, cap: u64, readonly: bool) {
         }
         let entries = map.len() as u64;
         if let Some(store) = STORE.get() {
-            if readonly && std::env::var_os("LARP_DSTORAGE_ZLIB_IMMUTABLE_INDEX").is_some_and(|v| v == "1") {
-                let _ = store.readonly_index.set(map);
+            if !map.is_empty() && !std::env::var_os("LARP_DSTORAGE_ZLIB_IMMUTABLE_INDEX").is_some_and(|v| v == "0") {
+                let _ = store.loaded_index.set(map);
             } else {
                 *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
             }
@@ -746,7 +741,7 @@ fn writer_thread(dir: PathBuf, cap: u64, readonly: bool) {
         if !WRITING.load(Acquire) {
             continue;
         }
-        if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
+        if store.lookup(&entry.key).is_some() {
             continue;
         }
         let path_bytes = entry.path.as_bytes();
@@ -894,24 +889,22 @@ pub(crate) fn prefetch_batch(keys: Vec<Key>) {
                     let (Some(view), Some(store)) = (VIEW.get(), STORE.get()) else { continue };
                     ranges.clear();
                     let mut bytes = 0;
-                    store.with_index(|index| {
-                        for key in batches.flatten() {
-                            if limited && (ranges.len() == MAX_RANGES || bytes == MAX_BYTES) {
-                                break;
-                            }
-                            if let Some(loc) = index.get(&key)
-                                && !loc.compressed()
-                                && let Some(at) = view.at(loc.payload_offset(), loc.disk_len())
-                            {
-                                let len = loc.disk_len();
-                                if limited && len > MAX_BYTES - bytes {
-                                    continue;
-                                }
-                                ranges.push((at as usize, len));
-                                bytes += len;
-                            }
+                    for key in batches.flatten() {
+                        if limited && (ranges.len() == MAX_RANGES || bytes == MAX_BYTES) {
+                            break;
                         }
-                    });
+                        if let Some(loc) = store.lookup(&key)
+                            && !loc.compressed()
+                            && let Some(at) = view.at(loc.payload_offset(), loc.disk_len())
+                        {
+                            let len = loc.disk_len();
+                            if limited && len > MAX_BYTES - bytes {
+                                continue;
+                            }
+                            ranges.push((at as usize, len));
+                            bytes += len;
+                        }
+                    }
                     let _zone = larp_tracy::zone!("dstorage: prefetch decoded cache", "ranges={} bytes={bytes}", ranges.len());
                     super::mapped::prefetch_ranges(&mut ranges);
                 }

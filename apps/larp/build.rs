@@ -20,7 +20,7 @@
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
 //! wrote into that folder is therefore followed by one more run of the
-//! script, which writes nothing.
+//! script, which normally skips recompilation.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -151,8 +151,6 @@ fn compile(
         command.arg("-enable-16bit-types");
     }
     if let Some(size) = heap_size {
-        // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
-        // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
     let grouped_lighting = to.components().any(|part| part.as_os_str() == "lighting-raw-loads");
@@ -163,11 +161,8 @@ fn compile(
     if structured && from.parent().and_then(Path::file_name).is_some_and(|name| name == "replace") {
         command.arg("-DLARP_GATHER_CASCADES");
     }
-    if grouped_lighting || structured {
-        // Keep the opt-in sidecar compatible with the Windows SDK validator even
-        // when cross-building with a newer DXC.
-        command.args(["-validator-version", "1.8"]);
-    }
+    // Keep newer cross-compilers compatible with the Windows SDK validator.
+    command.args(["-validator-version", "1.8"]);
     let run = command
         .arg(from)
         .arg("-Fo")
@@ -198,10 +193,10 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let entries = std::fs::read_dir(&sources).unwrap_or_else(|e| panic!("{}: {e}", sources.display()));
+    let flags = modified(&repo.join("apps/larp/build.rs"));
+    let mut bundled = Vec::new();
+    let mut files: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut failed: Vec<String> = Vec::new();
@@ -223,6 +218,7 @@ fn replacements() {
         let from = modified(path);
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
+            bundled.push(to.clone());
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -232,7 +228,7 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mut included = HashSet::new();
-        let inputs = dependency_time(path, &source, &mut included);
+        let inputs = dependency_time(path, &source, &mut included).zip(flags).map(|(a, b)| a.max(b));
         inputs_for_cargo.extend(included);
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let use_16bit = wants_16bit_types(&source);
@@ -256,6 +252,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            bundled.push(to.clone());
             if inputs.is_some_and(|last| modified(&to).is_some_and(|made| made >= last)) {
                 continue;
             }
@@ -277,6 +274,7 @@ fn replacements() {
         let dir = out.join("structured-cascades").join(subdir);
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let to = dir.join("191ecaed66eea3b1.compute.dxil");
+        bundled.push(to.clone());
         if !structured_inputs.is_some_and(|last| modified(&to).is_some_and(|made| made >= last)) {
             jobs.push((&structured, to, "cs_6_6", Some(heap_size), "-O2", false));
         }
@@ -321,4 +319,14 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+
+    // Only embed outputs owned by this build, including reused files and heap variants.
+    let mut index = String::from("&[\n");
+    for path in bundled {
+        let key = path.strip_prefix(&out).unwrap().to_str().unwrap().replace('\\', "/");
+        index.push_str(&format!("({key:?}, include_bytes!({path:?}) as &[u8]),\n"));
+    }
+    index.push(']');
+    let generated = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("shaders.rs");
+    std::fs::write(generated, index).unwrap();
 }
