@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/foam-sword.svg" width="104" alt="Dagorhir foam sword">
+</p>
+
 # Dagorhir v0.3
 
 A Windows build focused on smooth gameplay and high 0.1% lows.

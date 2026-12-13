@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="name">
+  <title id="name">Dagorhir embroidered foam sword</title>
+  <defs>
+    <linearGradient id="cloth" x2=".91" y2=".3">
+      <stop stop-color="#868992"/><stop offset=".13" stop-color="#737882"/><stop offset=".8" stop-color="#5a6069"/><stop offset="1" stop-color="#454c56"/>
+    </linearGradient>
+    <linearGradient id="grip">
+      <stop stop-color="#292d34"/><stop offset=".2" stop-color="#42474e"/><stop offset=".66" stop-color="#262a31"/><stop offset="1" stop-color="#1c1f25"/>
+    </linearGradient>
+    <linearGradient id="thread">
+      <stop stop-color="#b58c54"/><stop offset=".33" stop-color="#edda9c"/><stop offset=".72" stop-color="#d9b775"/><stop offset="1" stop-color="#a87a43"/>
+    </linearGradient>
+    <pattern id="weave" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path d="M0 1h2M2 3h2" stroke="#d1d4d9" stroke-width=".85" opacity=".24"/>
+      <path d="M1 1v2M3 3v1M3 0v1" stroke="#292e36" stroke-width="1" opacity=".28"/>
+    </pattern>
+    <path id="face" d="M-42-287q0-10 9-11h58q10 0 10 10v406q0 13-14 18h-43q-17-3-20-16Z"/>
+    <path id="wrap" d="M-17 0l34 14" fill="none"/>
+    <g id="knot" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M0 97c-6-17-25-23-25-43 0-12 9-20 17-20m16 0c8 0 17 8 17 20 0 20-19 26-25 43ZM0 82c-4-11-17-16-17-28 0-7 5-12 10-12m14 0c5 0 10 5 10 12 0 12-13 17-17 28Z"/>
+      <path d="M0 63c-6-8-12-14-12-24 0-11 7-17 12-26 5 9 12 15 12 26 0 10-6 16-12 24Zm0-14c-7-8-6-15 0-22 6 7 7 14 0 22Z"/>
+      <path d="M0 104q-8-7-23-9l-2-15q17 5 25 24Zm0 0q8-7 23-9l2-15q-17 5-25 24ZM-21 10q15 3 14 15-11-1-14-15ZM21 10Q6 13 7 25q11-1 14-15Z"/>
+    </g>
+  </defs>
+  <g transform="translate(250 256) rotate(45)">
+    <path d="M-18 135h36v128h-36Z" fill="url(#grip)" stroke="#545965" stroke-width="2"/>
+    <g stroke="#16191e" stroke-width="3">
+      <use href="#wrap" y="153"/><use href="#wrap" y="169"/><use href="#wrap" y="185"/>
+      <use href="#wrap" y="201"/><use href="#wrap" y="217"/><use href="#wrap" y="233"/>
+    </g>
+    <g stroke="#60636c" stroke-width="1.6">
+      <use href="#wrap" y="155"/><use href="#wrap" y="171"/><use href="#wrap" y="187"/>
+      <use href="#wrap" y="203"/><use href="#wrap" y="219"/><use href="#wrap" y="235"/>
+    </g>
+    <path d="M-26 257q0-7 9-8h34q9 0 10 8l4 30q1 13-12 16h-37q-14-3-13-16Z" fill="url(#grip)" stroke="#61646b" stroke-width="2"/>
+    <path d="M-26 264h53m-54 6h55" stroke="url(#thread)" stroke-width="3" transform="skewX(.1)"/>
+    <path d="M-25 264h50v4h-50Z" fill="url(#thread)"/>
+    <path d="M-10 281l10-7 10 7-10 7Z" fill="none" stroke="#d4b781" stroke-width="2.5"/>
+    <path d="M-33-298h58q9 0 15 6l9 11q4 4 4 13v387q0 11-10 17l-18 10h-45l-17-16q-6-6-6-17v-400Z" stroke="#4c515b" stroke-width="2" fill="#282e36"/>
+    <use href="#face" fill="url(#cloth)"/>
+    <use href="#face" fill="url(#weave)"/>
+    <path d="M-36 95v-378q0-9 8-9h48" fill="none" stroke="#b2b4b8" stroke-width="2.8" opacity=".62"/>
+    <path d="M30-282v377M-29-273V96" stroke="#303741" stroke-width="2.2" stroke-dasharray="5 4" opacity=".6"/>
+    <path d="M41-280l5 6v388q0 8-6 12" stroke="#555b63" stroke-width="2" fill="none"/>
+    <path d="M-41 107h76v14q-2 19-24 19h-26q-24-2-26-19Z" fill="#30353d"/>
+    <path d="M-41 108h76v5h-76Zm0 9h76v2h-76Z" fill="url(#thread)"/>
+    <path d="M35 108l17 6v5l-17-6Z" fill="#927046"/>
+    <g transform="translate(-3 -3) scale(.9 1)">
+      <path d="M0 13V-66l-5-13 5-33 5 33-5 13Z" stroke="#d1b57b" stroke-width="2.3" fill="none"/>
+      <path d="M-5-45q1 19-10 30 5-18 10-30ZM5-45q-1 19 10 30-5-18-10-30ZM-18-9l10 6v8l-10-6ZM18-9 8-3v8l10-6Z" fill="#e3c78b"/>
+      <use href="#knot" stroke="#35373b" stroke-width="5"/>
+      <use href="#knot" stroke="#e9ca88" stroke-width="3"/>
+    </g>
+    <path d="M-26 135h51q6 2 6 7v5q0 7-6 7h-51q-6 0-6-7v-5q0-6 6-7Z" fill="url(#grip)" stroke="#50545c" stroke-width="2"/>
+    <path d="M-24 141h48v4h-48Z" fill="url(#thread)"/>
+  </g>
+</svg>
