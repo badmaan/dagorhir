@@ -6,6 +6,7 @@
 rustflags = ["-C", "target-cpu=x86-64-v3"]
 
 [env]
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
