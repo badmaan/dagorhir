@@ -32,6 +32,7 @@ pub fn run(
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    graphics_db(&cfg, title_dir);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -506,6 +507,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
+        tracing::warn!(
+            "upscaler: none is provisioned, so the title's own upscaler runs, at the setting it chose: \
+             DLSS's models go in dlss\\ beside larp.exe (or LARP_DLSS_PATH), FSR's loader in fsr\\ (or \
+             LARP_FSR_PATH), DittoSR's in dittosr\\ (or LARP_DITTOSR_PATH)"
+        );
         not_used("neither DLSS, FSR nor DittoSR is there");
         return Ok(());
     }
@@ -526,6 +532,44 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The graphics texture database the title reads as it enters the world,
+/// relative to the game folder, and the size of a complete one.
+const GRAPHICS_DB: &str = r"data\ttdb\graphics\ttdb_graphics.ttpf";
+const GRAPHICS_DB_BYTES: u64 = 34_411_776;
+
+/// Set once the check below has run, so the line appears once a run (the run
+/// path and the start options both call it).
+static GRAPHICS_DB_CHECKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// One warn line where the graphics texture database is not a complete file,
+/// with what was measured, and the same measurement kept for the crash report
+/// (`larp_loader::note_graphics_db`): the title reads this database as it
+/// enters the world, so a fault while it does is reported with what was there.
+fn graphics_db(cfg: &larp_core::Config, title_dir: &Path) {
+    if GRAPHICS_DB_CHECKED.set(()).is_err() {
+        return;
+    }
+    // The title's own folder first, which is where `LARP_GAME_DIR` points on
+    // every launch that resolves it; the variable is the fallback.
+    let mut db = title_dir.join(GRAPHICS_DB);
+    if !db.exists() {
+        if let Some(dir) = cfg.game_dir.as_deref() {
+            db = dir.join(GRAPHICS_DB);
+        }
+    }
+    let said = match std::fs::metadata(&db).map(|file| file.len()) {
+        Ok(GRAPHICS_DB_BYTES) => return,
+        Ok(bytes) => format!("found {bytes} bytes, expected 34,411,776"),
+        Err(_) => "found no file, expected 34,411,776 bytes".to_owned(),
+    };
+    tracing::warn!(
+        path = %db.display(),
+        "graphics texture database: {said}; the title reads it as it enters the world, and a \
+         fault while it does is reported with this measurement"
+    );
+    larp_loader::note_graphics_db(&format!("{said}: {}", db.display()));
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -768,6 +812,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    graphics_db(&cfg, title_dir);
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };

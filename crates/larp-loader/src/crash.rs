@@ -510,9 +510,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push('\n');
     };
     line(format!(
-        "larp: {what} {:#010x} at {}{detail}",
+        "larp: {what} {:#010x} at {}{detail}{named}",
         code as u32,
-        locate(at)
+        locate(at),
+        named = code_name(code)
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default()
     ));
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
@@ -538,6 +541,35 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    // The stack says where; these say what it means, in the reports a user
+    // reads (a first-chance exception is often taken by a handler and goes
+    // nowhere, so they are left out of those).
+    if to_file {
+        line(format!("  where: {}", fault_place(at)));
+        // Both facts, never the offset alone: the measurement the startup
+        // check (`note_graphics_db`) took of the title's data, and only
+        // where that measurement was a missing or short file.
+        if title_rva(at) == Some(GRAPHICS_DB_ASSERT) {
+            if let Some(said) = graphics_db_measurement() {
+                line(format!(
+                    "  check: the graphics texture database is not the complete file ({said})"
+                ));
+                line("  seen: a sibling implementation of this interface reports a fault at this \
+                      offset when that file is absent: restore it from a complete game package, and \
+                      check that the game folder is the complete one"
+                    .to_owned());
+            }
+        }
+        if code == EXCEPTION_BREAKPOINT {
+            line(
+                "  next: a breakpoint in the title's own code is its assert. Where it follows an \
+                  unimplemented import, `--unimplemented zero` returns 0 from those instead of \
+                  trapping; the `hook guard:` lines below say whether LARP_HOOK_CATCH caught a \
+                  panic in a hook body"
+                    .to_owned(),
+            );
+        }
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
@@ -784,6 +816,80 @@ pub fn locate(address: usize) -> String {
 }
 
 fn module_of(address: usize) -> Option<String> {
+    let (name, base) = module_name_and_base(address)?;
+    Some(format!("{name}+{:#x}", address - base))
+}
+
+/// The file name of the module `address` lies in (the title's own is the
+/// `larp-image-*.dll` it was prepared as), to say whose code faulted.
+fn module_name(address: usize) -> Option<String> {
+    module_name_and_base(address).map(|(name, _)| name)
+}
+
+/// One plain line on where `address` lies: the title's code, or the layer's
+/// or a driver's.
+fn fault_place(address: usize) -> String {
+    match module_name(address) {
+        Some(name) if name.starts_with("larp-image-") => format!(
+            "in the title's own code ({name}), not in the layer or the driver: the title raised \
+             this, at the frames below it"
+        ),
+        Some(name) => format!("in {name}, not in the title's own code"),
+        None => "in no loaded module (a call through a bad function pointer)".to_owned(),
+    }
+}
+
+/// The title's own bytes' offset of `address` where it lies in the prepared
+/// `larp-image-*.dll` (module bases differ per build, so only offsets
+/// compare), or nothing anywhere else.
+fn title_rva(address: usize) -> Option<usize> {
+    let (name, base) = module_name_and_base(address)?;
+    (name.starts_with("larp-image-") && address >= base).then(|| address - base)
+}
+
+/// The offset the title has been seen to fault at as it reads its graphics
+/// texture database: `+0x3e42541` of the prepared image, the value a sibling
+/// implementation of this interface names. Matched module-relative, since a
+/// module's base differs per build.
+const GRAPHICS_DB_ASSERT: usize = 0x3e4_2541;
+
+/// What the startup check measured of the title's graphics texture database,
+/// kept for the crash reports where it was not the complete file.
+static GRAPHICS_DB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Keeps the startup check's measurement (`expected 34,411,776 bytes, found
+/// ...`) for the crash report. A measurement, never a claim about what caused
+/// a fault: the report says only what was found on disk.
+pub fn note_graphics_db(said: &str) {
+    let _ = GRAPHICS_DB.set(said.to_owned());
+}
+
+fn graphics_db_measurement() -> Option<&'static str> {
+    GRAPHICS_DB.get().map(String::as_str)
+}
+
+/// The name Windows gives the exception `code`: a breakpoint is a title
+/// assertion, an access violation a bad pointer, and the number alone says
+/// neither.
+fn code_name(code: i32) -> Option<&'static str> {
+    // A `const` is a pattern, a cast is not; these two have no import.
+    const EXCEPTION_SINGLE_STEP: i32 = 0x8000_0004u32 as i32;
+    const STATUS_STACK_BUFFER_OVERRUN: i32 = 0xC000_0409u32 as i32;
+    Some(match code {
+        EXCEPTION_ACCESS_VIOLATION => "EXCEPTION_ACCESS_VIOLATION",
+        EXCEPTION_BREAKPOINT => "EXCEPTION_BREAKPOINT",
+        EXCEPTION_ILLEGAL_INSTRUCTION => "EXCEPTION_ILLEGAL_INSTRUCTION",
+        EXCEPTION_PRIV_INSTRUCTION => "EXCEPTION_PRIV_INSTRUCTION",
+        EXCEPTION_INT_DIVIDE_BY_ZERO => "EXCEPTION_INT_DIVIDE_BY_ZERO",
+        EXCEPTION_STACK_OVERFLOW => "EXCEPTION_STACK_OVERFLOW",
+        CPP_EXCEPTION => "MSVC C++ exception thrown",
+        EXCEPTION_SINGLE_STEP => "EXCEPTION_SINGLE_STEP",
+        STATUS_STACK_BUFFER_OVERRUN => "STATUS_STACK_BUFFER_OVERRUN (abort)",
+        _ => return None,
+    })
+}
+
+fn module_name_and_base(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -800,8 +906,8 @@ fn module_of(address: usize) -> Option<String> {
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_owned();
+    Some((name, module as usize))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory

@@ -39,6 +39,8 @@ The explosion test drops 32 vehicles, including eight aircraft, while firing and
 
 Extract the ZIP and double-click **`larp.exe`**. If prompted, select your game’s **`.exe`** once. Dagorhir remembers it. Press **F10** for settings.
 
+**Optional runtimes (the ZIP does not include them).** The Agility SDK runtime, `D3D12\D3D12Core.dll` (NuGet package `Microsoft.Direct3D.D3D12`, its `build/native/bin/x64`), goes in a `D3D12\` folder beside `larp.exe`; without it, Windows' own runtime is used and buffer views by byte offset (`ID3D12Device15`) are unavailable, which the log says with one `D3D12 runtime:` warning at startup. DLSS's models go in `dlss\`, FSR's loader in `fsr\`, DittoSR's in `dittosr\` (or point `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH` at them); with none of them the title runs on its own upscaler, at the setting it chose.
+
 ## Upgrading
 
 Close Dagorhir, extract the new ZIP into the same folder and replace matching files. **Keep your saves, settings and caches.** Dagorhir rebuilds what it needs automatically.

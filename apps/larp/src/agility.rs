@@ -36,19 +36,36 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 /// - a `D3D12Core.dll` there of another version than 620: that version
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
-pub fn choose() {
+///
+/// Returns why it fell back to Windows' own runtime where that is a
+/// degradation (nothing beside the program, or no runtime there), for
+/// [`warn_if_degraded`]: this runs before the log is up, so the line that
+/// names the cost comes from there.
+pub fn choose() -> Option<&'static str> {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
-        (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
-        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
+    let (version, why, degraded) = match (off, bytes.as_deref().map(agility_version)) {
+        (true, _) => (os_runtime(), "LARP_AGILITY=0", false),
+        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe", true),
+        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime", true),
+        (false, Some(Some(620))) => return None,
+        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll", false),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    degraded.then_some(why)
+}
+
+/// One warn line for a fallback [`choose`] named as a degradation: what it
+/// costs the device, and where the runtime that avoids it comes from.
+pub fn warn_if_degraded(degraded: Option<&str>) {
+    let Some(why) = degraded else { return };
+    tracing::warn!(
+        "D3D12 runtime: Windows' own ({why}): buffer views by byte offset (ID3D12Device15) are \
+         unavailable; add the Agility SDK runtime to D3D12\\ beside larp.exe (NuGet package \
+         Microsoft.Direct3D.D3D12, its build/native/bin/x64)"
+    );
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is

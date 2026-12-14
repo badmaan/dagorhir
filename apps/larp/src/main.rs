@@ -271,7 +271,7 @@ fn main() -> Result<()> {
     #[cfg(feature = "diagnostics")]
     let diag_alloc_count = diag_alloc::configure();
     larp_hle::on_pre_trim(mimalloc_opt::collect_force);
-    agility::choose();
+    let agility_degraded = agility::choose();
     let _log = larp_core::logging::init();
     #[cfg(feature = "diagnostics")]
     mimalloc_report.log(Some(diag_alloc_count));
@@ -333,6 +333,9 @@ fn main() -> Result<()> {
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             let host = execute.then(host_name::apply);
+            // Windows' own D3D12 runtime costs the device buffer views by byte
+            // offset; said once the log is up, since `choose` runs before it.
+            agility::warn_if_degraded(agility_degraded);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
